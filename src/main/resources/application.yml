@@ -1,0 +1,61 @@
+server:
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+  error:
+    include-message: never
+  tomcat:
+    max-swallow-size: 2MB
+spring:
+  application:
+    name: llm-gateway
+  lifecycle:
+    timeout-per-shutdown-phase: 125s
+  datasource:
+    url: ${DB_URL:jdbc:mysql://127.0.0.1:3306/llm_gateway?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true}
+    username: ${DB_USER:gateway}
+    password: ${DB_PASSWORD:}
+    hikari:
+      maximum-pool-size: ${DB_POOL_SIZE:16}
+  sql:
+    init:
+      mode: always
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      timeout: 2s
+  rabbitmq:
+    host: ${RABBITMQ_HOST:127.0.0.1}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USER:}
+    password: ${RABBITMQ_PASSWORD:}
+    connection-timeout: 3s
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template:
+      mandatory: true
+    listener:
+      simple:
+        acknowledge-mode: manual
+        prefetch: 32
+        concurrency: 2
+        retry:
+          enabled: true
+          max-attempts: 3
+          initial-interval: 200ms
+          multiplier: 2
+mybatis-plus:
+  global-config:
+    banner: false
+  configuration:
+    map-underscore-to-camel-case: true
+app:
+  jwt-secret: ${APP_JWT_SECRET}
+  admin-username: ${ADMIN_USERNAME:admin}
+  admin-password: ${ADMIN_PASSWORD}
+  initial-quota-micros: ${INITIAL_QUOTA_MICROS:1000000}
+  failure-threshold: ${FAILURE_THRESHOLD:3}
+  breaker-cooldown: ${BREAKER_COOLDOWN:30s}
+  baseline: ${BENCH_BASELINE:false}
+  relay-enabled: ${AUDIT_RELAY_ENABLED:true}

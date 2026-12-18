@@ -1,0 +1,100 @@
+package dev.llmgateway.gateway;
+
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import dev.llmgateway.config.ApiException;
+import dev.llmgateway.mapper.UpstreamChannelMapper;
+import dev.llmgateway.model.UpstreamChannel;
+import okhttp3.HttpUrl;
+import org.springframework.stereotype.Service;
+
+import java.time.Instant;
+import java.util.List;
+
+@Service
+public class ChannelCatalog {
+    private final UpstreamChannelMapper channels;
+    private final ChannelSecrets secrets;
+    private List<UpstreamChannel> enabled = List.of();
+    private long refreshedAt;
+
+    public ChannelCatalog(UpstreamChannelMapper channels, ChannelSecrets secrets) {
+        this.channels = channels;
+        this.secrets = secrets;
+        refreshedAt = System.nanoTime() - 3_000_000_000L;
+    }
+
+    public List<UpstreamChannel> all() {
+        return channels.selectList(new QueryWrapper<UpstreamChannel>().orderByDesc("id"));
+    }
+
+    public synchronized List<UpstreamChannel> enabled() {
+        long now = System.nanoTime();
+        if (now - refreshedAt >= 2_000_000_000L) {
+            enabled = List.copyOf(channels.selectList(new QueryWrapper<UpstreamChannel>().eq("status", "ENABLED")));
+            refreshedAt = now;
+        }
+        return enabled;
+    }
+
+    public UpstreamChannel save(Long id, String name, String provider, String url, String apiKey,
+                                String models, int weight, String status) {
+        var parsed = HttpUrl.parse(url);
+        if (parsed == null || !parsed.username().isEmpty() || !parsed.password().isEmpty()
+                || parsed.query() != null || parsed.fragment() != null) {
+            throw ApiException.invalid("baseUrl must be an HTTP(S) URL without credentials, query or fragment");
+        }
+        String base = parsed.toString().replaceFirst("/+$", "");
+        if (!base.endsWith("/v1")) {
+            base += "/v1";
+        }
+        String normalizedModels = ModelNames.normalize(models);
+        if (normalizedModels.isEmpty()) {
+            throw ApiException.invalid("At least one model must be configured");
+        }
+
+        UpstreamChannel channel = new UpstreamChannel();
+        channel.id = id;
+        channel.name = name.strip();
+        channel.provider = provider.strip();
+        channel.baseUrl = base;
+        if (apiKey != null && !apiKey.isBlank()) {
+            if (!apiKey.matches("[!-~]+")) {
+                throw ApiException.invalid("Channel API key must contain visible ASCII without spaces");
+            }
+            channel.apiKey = secrets.encrypt(apiKey);
+        }
+        channel.models = normalizedModels;
+        channel.weight = weight;
+        channel.status = status == null ? "ENABLED" : validateStatus(status);
+        channel.updatedAt = Instant.now();
+        if (id == null) {
+            channels.insert(channel);
+        } else if (channels.updateById(channel) != 1) {
+            throw ApiException.missing("Channel not found");
+        }
+        invalidate();
+        return channels.selectById(channel.id);
+    }
+
+    public UpstreamChannel changeStatus(long id, String status) {
+        int count = channels.update(null, new UpdateWrapper<UpstreamChannel>().eq("id", id)
+                .set("status", validateStatus(status)).set("updated_at", Instant.now()));
+        if (count == 0) {
+            throw ApiException.missing("Channel not found");
+        }
+        invalidate();
+        return channels.selectById(id);
+    }
+
+    private synchronized void invalidate() {
+        refreshedAt = System.nanoTime() - 2_000_000_000L;
+    }
+
+    private static String validateStatus(String status) {
+        if (!List.of("ENABLED", "DISABLED").contains(status)) {
+            throw ApiException.invalid("Invalid channel status");
+        }
+        return status;
+    }
+}

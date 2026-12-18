@@ -1,0 +1,227 @@
+package dev.llmgateway;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.rabbitmq.client.Channel;
+import dev.llmgateway.auth.KeyAuthenticator;
+import dev.llmgateway.billing.AuditConsumer;
+import dev.llmgateway.billing.AuditEvent;
+import dev.llmgateway.mapper.ApiCallLogMapper;
+import dev.llmgateway.mapper.QuotaLedgerMapper;
+import dev.llmgateway.mapper.SysUserMapper;
+import dev.llmgateway.mapper.UpstreamChannelMapper;
+import dev.llmgateway.mapper.VirtualApiKeyMapper;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.amqp.core.Message;
+import org.springframework.amqp.core.MessageProperties;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.data.redis.core.HashOperations;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.data.redis.core.script.RedisScript;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+@ActiveProfiles("test")
+class ConsoleAndAuditTest {
+    private static final String PASSWORD = UUID.randomUUID().toString();
+    private static final String JWT_SECRET = UUID.randomUUID().toString();
+
+    @DynamicPropertySource
+    static void settings(DynamicPropertyRegistry config) {
+        config.add("app.jwt-secret", () -> JWT_SECRET);
+        config.add("app.admin-password", () -> PASSWORD);
+    }
+
+    @Autowired MockMvc mvc;
+    @Autowired ObjectMapper json;
+    @Autowired AuditConsumer consumer;
+    @Autowired SysUserMapper users;
+    @Autowired VirtualApiKeyMapper keyRows;
+    @Autowired ApiCallLogMapper logs;
+    @Autowired QuotaLedgerMapper ledger;
+    @Autowired UpstreamChannelMapper channels;
+    @MockitoBean StringRedisTemplate redis;
+
+    private Map<String, String> cache;
+
+    @BeforeEach
+    @SuppressWarnings("unchecked")
+    void redisCache() {
+        cache = new ConcurrentHashMap<>();
+        var strings = (ValueOperations<String, String>) mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(strings);
+        when(redis.opsForHash()).thenReturn(mock(HashOperations.class));
+        when(strings.get(anyString())).thenAnswer(call -> cache.get(call.getArgument(0)));
+        when(strings.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenAnswer(call ->
+                cache.putIfAbsent(call.getArgument(0), call.getArgument(1)) == null);
+        when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString(), anyString()))
+                .thenAnswer(call -> {
+                    List<String> names = call.getArgument(1);
+                    return cache.replace(names.get(0), call.getArgument(2), call.getArgument(3)) ? 1L : 0L;
+                });
+        when(redis.delete(anyCollection())).thenAnswer(call -> {
+            List<String> names = call.getArgument(0);
+            names.forEach(cache::remove);
+            return (long) names.size();
+        });
+    }
+
+    @Test
+    void registrationLoginAndRole() throws Exception {
+        String username = username();
+        mvc.perform(body(post("/api/auth/register"), Map.of("username", username, "password", "short")))
+                .andExpect(status().isBadRequest());
+        var credentials = Map.of("username", username, "password", PASSWORD);
+        var user = call(body(post("/api/auth/register"), credentials), 201);
+        assertThat(user.get("role").asText()).isEqualTo("USER");
+        assertThat(user.get("remainingMicros").asLong()).isPositive();
+        assertThat(user.has("passwordHash")).isFalse();
+        assertThat(users.selectById(user.get("id").asLong()).passwordHash).startsWith("$2a$");
+        mvc.perform(body(post("/api/auth/register"), credentials)).andExpect(status().isConflict());
+        mvc.perform(body(post("/api/auth/login"), Map.of("username", username, "password", PASSWORD + "x")))
+                .andExpect(status().isUnauthorized());
+
+        String token = login(username);
+        mvc.perform(bearer(get("/api/auth/me"), token))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.username").value(username));
+        mvc.perform(bearer(get("/api/admin/users"), token)).andExpect(status().isForbidden());
+        mvc.perform(get("/api/keys")).andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void keyOwnershipAndCacheInvalidation() throws Exception {
+        var owner = newUser();
+        var outsider = newUser();
+        var issued = issue(owner.token);
+        long id = issued.get("id").asLong();
+        String raw = issued.get("apiKey").asText();
+        assertThat(keyRows.selectById(id).keyHash).isEqualTo(KeyAuthenticator.hash(raw));
+        String cacheKey = "gw:auth:" + KeyAuthenticator.hash(raw);
+
+        mvc.perform(bearer(get("/v1/models"), raw)).andExpect(status().isOk());
+        assertThat(cache).containsKey(cacheKey);
+        mvc.perform(bearer(post("/api/keys/{id}/revoke", id), outsider.token)).andExpect(status().isForbidden());
+        mvc.perform(bearer(get("/api/keys").param("userId", Long.toString(owner.id)), outsider.token))
+                .andExpect(status().isForbidden());
+        mvc.perform(bearer(get("/api/keys"), outsider.token)).andExpect(jsonPath("$.length()").value(0));
+
+        mvc.perform(body(bearer(put("/api/keys/{id}", id), owner.token), Map.of("rpmLimit", 20)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.rpmLimit").value(20));
+        assertThat(cache).doesNotContainKey(cacheKey);
+        mvc.perform(bearer(get("/v1/models"), raw)).andExpect(status().isOk());
+        mvc.perform(bearer(post("/api/keys/{id}/revoke", id), owner.token)).andExpect(status().isOk());
+        assertThat(cache).doesNotContainKey(cacheKey);
+        mvc.perform(bearer(get("/v1/models"), raw)).andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error.code").value("invalid_api_key"));
+        assertThat(cache).containsEntry(cacheKey, "-");
+        verify(redis, atLeastOnce()).execute(any(RedisScript.class), eq(List.of(cacheKey)), anyString(), eq("-"), eq("10"));
+    }
+
+    @Test
+    void adminMaskAndUserDisable() throws Exception {
+        String admin = login("admin");
+        String secret = UUID.randomUUID().toString();
+        JsonNode channel = call(body(bearer(post("/api/admin/channels"), admin), Map.of(
+                "name", "test", "provider", "Ollama", "baseUrl", "http://127.0.0.1:11434", "apiKey", secret,
+                "models", "ollama", "weight", 1)), 201);
+        assertThat(channel.get("apiKey").asText()).isEqualTo("••••••••");
+        assertThat(channels.selectById(channel.get("id").asLong()).apiKey).doesNotContain(secret);
+        var user = newUser();
+        var key = issue(user.token).get("apiKey").asText();
+        mvc.perform(bearer(get("/v1/models"), key)).andExpect(status().isOk());
+        mvc.perform(body(bearer(put("/api/admin/users/{id}/status", user.id), admin), Map.of("status", "DISABLED")))
+                .andExpect(status().isOk());
+        mvc.perform(bearer(get("/v1/models"), key)).andExpect(status().isUnauthorized());
+        mvc.perform(bearer(get("/api/auth/me"), user.token)).andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void manualAckAndIdempotentAuditWithTransactionRollback() throws Exception {
+        var owner = newUser();
+        var outsider = newUser();
+        long keyId = issue(owner.token).get("id").asLong();
+        String requestId = UUID.randomUUID().toString();
+        var event = new AuditEvent(requestId, owner.id, keyId, null, "mock", 4, 6, 10,
+                15, 200, false, null, Instant.now());
+        Channel delivery = mock(Channel.class);
+        var props = new MessageProperties();
+        props.setDeliveryTag(1);
+        var message = new Message(json.writeValueAsBytes(event), props);
+        consumer.receive(message, delivery);
+        consumer.receive(message, delivery);
+        verify(delivery, times(2)).basicAck(1, false);
+        assertThat(users.selectById(owner.id).quotaUsedMicros).isEqualTo(10);
+        assertThat(keyRows.selectById(keyId).quotaUsedMicros).isEqualTo(10);
+        assertThat(logs.totals(owner.id, keyId, null).callCount).isEqualTo(1);
+        assertThat(ledger.selectList(null)).filteredOn(row -> requestId.equals(row.requestId)).hasSize(1);
+        mvc.perform(bearer(get("/api/logs").param("keyId", Long.toString(keyId)), outsider.token))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(0));
+
+        var oversized = new AuditEvent(UUID.randomUUID().toString(), owner.id, keyId, null,
+                "mock", 400, 600, 1000, 10, 200, false, null, Instant.now());
+        assertThatThrownBy(() -> consumer.receive(new Message(json.writeValueAsBytes(oversized), props), delivery))
+                .isInstanceOf(IllegalStateException.class);
+        verifyNoMoreInteractions(delivery);
+        assertThat(users.selectById(owner.id).quotaUsedMicros).isEqualTo(10);
+        assertThat(logs.totals(owner.id, keyId, null).callCount).isEqualTo(1);
+    }
+
+    private User newUser() throws Exception {
+        String username = username();
+        long id = call(body(post("/api/auth/register"), Map.of("username", username, "password", PASSWORD)), 201)
+                .get("id").asLong();
+        return new User(id, login(username));
+    }
+
+    private JsonNode issue(String token) throws Exception {
+        return call(body(bearer(post("/api/keys"), token),
+                Map.of("keyName", "test", "rpmLimit", 60, "quotaLimitMicros", 100)), 201);
+    }
+
+    private String login(String username) throws Exception {
+        return call(body(post("/api/auth/login"), Map.of("username", username, "password", PASSWORD)), 200)
+                .get("token").asText();
+    }
+
+    private JsonNode call(MockHttpServletRequestBuilder request, int code) throws Exception {
+        return json.readTree(mvc.perform(request).andExpect(status().is(code)).andReturn()
+                .getResponse().getContentAsByteArray());
+    }
+
+    private MockHttpServletRequestBuilder body(MockHttpServletRequestBuilder request, Object data) throws Exception {
+        return request.contentType("application/json").content(json.writeValueAsBytes(data));
+    }
+
+    private static MockHttpServletRequestBuilder bearer(MockHttpServletRequestBuilder request, String token) {
+        return request.header("Authorization", "Bearer " + token);
+    }
+
+    private static String username() {
+        return "user-" + UUID.randomUUID().toString().substring(0, 12);
+    }
+
+    private record User(long id, String token) {}
+}

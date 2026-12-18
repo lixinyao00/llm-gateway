@@ -1,0 +1,8 @@
+.git
+.idea
+.env*
+target
+**/node_modules
+**/dist
+src/main/resources/static
+**/__pycache__

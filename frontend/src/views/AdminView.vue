@@ -1,0 +1,498 @@
+<template>
+  <AppShell>
+    <div class="page">
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">管理后台</h1>
+          <p class="page-sub">管理上游渠道、用户配额与渠道健康状态。</p>
+        </div>
+      </div>
+
+      <div class="tabs" style="max-width: 360px; margin-bottom: 20px">
+        <button type="button" :class="{ active: tab === 'channels' }" @click="switchTab('channels')">渠道</button>
+        <button type="button" :class="{ active: tab === 'users' }" @click="switchTab('users')">用户</button>
+        <button type="button" :class="{ active: tab === 'health' }" @click="switchTab('health')">渠道健康</button>
+      </div>
+
+      <div v-if="error" class="alert alert-error" style="margin-bottom: 14px">{{ error }}</div>
+
+      <!-- ================= 渠道 ================= -->
+      <div v-if="tab === 'channels'" class="card">
+        <div class="card-head">
+          <h2 class="card-title">渠道列表</h2>
+          <div style="display: flex; gap: 8px">
+            <button class="btn btn-sm" type="button" :disabled="loading" @click="loadChannels">刷新</button>
+            <button class="btn btn-sm btn-primary" type="button" @click="openCreateChannel">+ 新建渠道</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>名称</th>
+                <th>Provider</th>
+                <th>Base URL</th>
+                <th>API Key</th>
+                <th>模型</th>
+                <th class="num">权重</th>
+                <th>状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="loading && !channels.length">
+                <td colspan="9" class="empty"><span class="spinner"></span> 加载中…</td>
+              </tr>
+              <tr v-else-if="!channels.length">
+                <td colspan="9" class="empty">暂无渠道。</td>
+              </tr>
+              <tr v-for="c in channels" :key="c.id">
+                <td class="muted">#{{ c.id }}</td>
+                <td>{{ c.name }}</td>
+                <td><span class="tag">{{ c.provider }}</span></td>
+                <td class="mono ellipsis" :title="c.baseUrl">{{ c.baseUrl }}</td>
+                <td class="mono muted">{{ c.apiKey || '—' }}</td>
+                <td>
+                  <template v-if="parseModels(c.models).length">
+                    <span v-for="m in parseModels(c.models)" :key="m" class="tag">{{ m }}</span>
+                  </template>
+                  <span v-else class="muted">—</span>
+                </td>
+                <td class="num">{{ c.weight ?? '—' }}</td>
+                <td>
+                  <span class="badge" :class="c.status === 'ENABLED' ? 'badge-success' : 'badge-neutral'">
+                    {{ c.status === 'ENABLED' ? '启用' : '禁用' }}
+                  </span>
+                </td>
+                <td>
+                  <div class="actions">
+                    <button class="btn-link" type="button" @click="openEditChannel(c)">编辑</button>
+                    <button
+                      class="btn-link"
+                      :class="c.status === 'ENABLED' ? 'danger' : ''"
+                      type="button"
+                      :disabled="busyId === 'ch-' + c.id"
+                      @click="toggleChannel(c)"
+                    >{{ c.status === 'ENABLED' ? '禁用' : '启用' }}</button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- ================= 用户 ================= -->
+      <div v-else-if="tab === 'users'" class="card">
+        <div class="card-head">
+          <h2 class="card-title">用户列表</h2>
+          <button class="btn btn-sm" type="button" :disabled="loading" @click="loadUsers">刷新</button>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>用户名</th>
+                <th>角色</th>
+                <th>状态</th>
+                <th class="num">已用 / 配额</th>
+                <th class="num">剩余额度</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="loading && !users.length">
+                <td colspan="7" class="empty"><span class="spinner"></span> 加载中…</td>
+              </tr>
+              <tr v-else-if="!users.length">
+                <td colspan="7" class="empty">暂无用户。</td>
+              </tr>
+              <tr v-for="u in users" :key="u.id">
+                <td class="muted">#{{ u.id }}</td>
+                <td>{{ u.username }}</td>
+                <td>
+                  <span class="badge plain" :class="u.role === 'ADMIN' ? 'badge-info' : 'badge-neutral'">
+                    {{ u.role === 'ADMIN' ? '管理员' : '用户' }}
+                  </span>
+                </td>
+                <td>
+                  <span class="badge" :class="userStatusClass(u.status)">{{ userStatusLabel(u.status) }}</span>
+                </td>
+                <td class="num nowrap">
+                  {{ fmtMicros(u.quotaUsedMicros) }}
+                  <span class="muted">/ {{ u.quotaLimitMicros == null ? '不限' : fmtMicros(u.quotaLimitMicros) }}</span>
+                </td>
+                <td class="num nowrap">{{ u.remainingMicros == null ? '—' : fmtMicros(u.remainingMicros) }}</td>
+                <td>
+                  <div class="actions">
+                    <button class="btn-link" type="button" @click="openQuota(u)">调整配额</button>
+                    <button
+                      class="btn-link"
+                      :class="u.status === 'ACTIVE' ? 'danger' : ''"
+                      type="button"
+                      :disabled="busyId === 'u-' + u.id || u.id === auth.user?.id"
+                      :title="u.id === auth.user?.id ? '不能修改自己的状态' : ''"
+                      @click="toggleUser(u)"
+                    >{{ u.status === 'ACTIVE' ? '禁用' : '启用' }}</button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- ================= 渠道健康 ================= -->
+      <div v-else class="card">
+        <div class="card-head">
+          <h2 class="card-title">渠道健康状态</h2>
+          <button class="btn btn-sm" type="button" :disabled="loading" @click="loadHealth">刷新</button>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>名称</th>
+                <th>健康状态</th>
+                <th class="num">连续失败次数</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="loading && !health.length">
+                <td colspan="4" class="empty"><span class="spinner"></span> 加载中…</td>
+              </tr>
+              <tr v-else-if="!health.length">
+                <td colspan="4" class="empty">暂无健康数据。</td>
+              </tr>
+              <tr v-for="h in health" :key="h.id">
+                <td class="muted">#{{ h.id }}</td>
+                <td>{{ h.name || '—' }}</td>
+                <td>
+                  <span class="badge" :class="healthClass(h.state)">{{ healthLabel(h.state) }}</span>
+                </td>
+                <td class="num">{{ h.failures ?? 0 }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- 渠道表单 -->
+    <Modal v-if="showChannelForm" :title="editingChannel ? '编辑渠道' : '新建渠道'" @close="closeChannelForm">
+      <form class="login-form" style="gap: 14px" @submit.prevent="saveChannel">
+        <div class="row-2">
+          <div class="field">
+            <label for="ch-name">名称</label>
+            <input id="ch-name" v-model.trim="channelForm.name" class="input" type="text" placeholder="例如：OpenAI 主通道" required />
+          </div>
+          <div class="field">
+            <label for="ch-provider">Provider</label>
+            <input id="ch-provider" v-model.trim="channelForm.provider" class="input" type="text" placeholder="openai" required />
+          </div>
+        </div>
+        <div class="field">
+          <label for="ch-url">Base URL</label>
+          <input id="ch-url" v-model.trim="channelForm.baseUrl" class="input" type="url" placeholder="https://api.openai.com" required />
+        </div>
+        <div class="field">
+          <label for="ch-key">API Key</label>
+          <input
+            id="ch-key"
+            v-model.trim="channelForm.apiKey"
+            class="input"
+            type="password"
+            autocomplete="new-password"
+            :placeholder="editingChannel ? '留空表示不修改' : '请输入 API Key'"
+            :required="!editingChannel"
+          />
+          <span v-if="editingChannel" class="hint">留空将保留原有密钥。</span>
+        </div>
+        <div class="field">
+          <label for="ch-models">模型</label>
+          <input id="ch-models" v-model.trim="channelForm.models" class="input" type="text" placeholder="gpt-4o,gpt-4o-mini" required />
+          <span class="hint">多个模型用英文逗号分隔。</span>
+        </div>
+        <div class="row-2">
+          <div class="field">
+            <label for="ch-weight">权重</label>
+            <input id="ch-weight" v-model="channelForm.weight" class="input" type="number" min="1" max="1000" step="1" placeholder="1" />
+          </div>
+          <div class="field">
+            <label for="ch-status">状态</label>
+            <select id="ch-status" v-model="channelForm.status" class="select">
+              <option value="ENABLED">启用</option>
+              <option value="DISABLED">禁用</option>
+            </select>
+          </div>
+        </div>
+
+        <div v-if="formError" class="alert alert-error">{{ formError }}</div>
+
+        <div class="modal-foot" style="margin: 6px -20px -20px; padding: 14px 20px">
+          <button class="btn" type="button" @click="closeChannelForm">取消</button>
+          <button class="btn btn-primary" type="submit" :disabled="saving">
+            <span v-if="saving" class="spinner"></span>
+            {{ saving ? '保存中…' : editingChannel ? '保存修改' : '创建' }}
+          </button>
+        </div>
+      </form>
+    </Modal>
+
+    <!-- 配额表单 -->
+    <Modal v-if="quotaUser" :title="`调整配额 · ${quotaUser.username}`" @close="quotaUser = null">
+      <form class="login-form" style="gap: 14px" @submit.prevent="saveQuota">
+        <dl class="kv-list">
+          <dt>已用额度</dt>
+          <dd>{{ fmtMicros(quotaUser.quotaUsedMicros) }}</dd>
+          <dt>当前上限</dt>
+          <dd>{{ quotaUser.quotaLimitMicros == null ? '不限' : fmtMicros(quotaUser.quotaLimitMicros) }}</dd>
+        </dl>
+        <div class="field">
+          <label for="q-limit">配额上限（micros）</label>
+          <input id="q-limit" v-model="quotaForm.quotaLimitMicros" class="input" type="number" min="0" step="1" required />
+          <span class="hint">≈ {{ fmtMicros(quotaForm.quotaLimitMicros) }} · 1 元 = 1,000,000 micros</span>
+        </div>
+        <div v-if="formError" class="alert alert-error">{{ formError }}</div>
+        <div class="modal-foot" style="margin: 6px -20px -20px; padding: 14px 20px">
+          <button class="btn" type="button" @click="quotaUser = null">取消</button>
+          <button class="btn btn-primary" type="submit" :disabled="saving">
+            <span v-if="saving" class="spinner"></span>
+            {{ saving ? '保存中…' : '保存' }}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  </AppShell>
+</template>
+
+<script setup>
+import { onMounted, reactive, ref } from 'vue'
+import AppShell from '../components/AppShell.vue'
+import Modal from '../components/Modal.vue'
+import { adminApi } from '../api'
+import { auth } from '../stores/auth'
+import { fmtMicros, parseModels } from '../utils/format'
+
+const tab = ref('channels')
+const loading = ref(false)
+const saving = ref(false)
+const error = ref('')
+const formError = ref('')
+const busyId = ref(null)
+
+const channels = ref([])
+const users = ref([])
+const health = ref([])
+
+const showChannelForm = ref(false)
+const editingChannel = ref(null)
+const channelForm = reactive({ name: '', provider: '', baseUrl: '', apiKey: '', models: '', weight: '', status: 'ENABLED' })
+
+const quotaUser = ref(null)
+const quotaForm = reactive({ quotaLimitMicros: '' })
+
+function healthLabel(state) {
+  const s = String(state || '').toUpperCase()
+  if (s === 'HEALTHY' || s === 'UP' || s === 'OK') return '健康'
+  if (s === 'UNHEALTHY' || s === 'DOWN' || s === 'FAILED') return '异常'
+  if (s === 'DEGRADED' || s === 'WARNING') return '降级'
+  return state || '未知'
+}
+
+function healthClass(state) {
+  const s = String(state || '').toUpperCase()
+  if (s === 'HEALTHY' || s === 'UP' || s === 'OK') return 'badge-success'
+  if (s === 'UNHEALTHY' || s === 'DOWN' || s === 'FAILED') return 'badge-danger'
+  if (s === 'DEGRADED' || s === 'WARNING') return 'badge-warn'
+  return 'badge-neutral'
+}
+
+function userStatusLabel(status) {
+  const s = String(status || '').toUpperCase()
+  if (s === 'ACTIVE' || s === 'ENABLED') return '正常'
+  if (s === 'DISABLED' || s === 'BANNED' || s === 'INACTIVE') return '禁用'
+  return status || '未知'
+}
+
+function userStatusClass(status) {
+  const s = String(status || '').toUpperCase()
+  if (s === 'ACTIVE' || s === 'ENABLED') return 'badge-success'
+  if (s === 'DISABLED' || s === 'BANNED' || s === 'INACTIVE') return 'badge-danger'
+  return 'badge-neutral'
+}
+
+async function loadChannels() {
+  loading.value = true
+  error.value = ''
+  try {
+    const res = await adminApi.channels()
+    channels.value = Array.isArray(res) ? res : res?.items || []
+  } catch (e) {
+    error.value = e.message || '加载渠道失败'
+  } finally {
+    loading.value = false
+  }
+}
+
+async function loadUsers() {
+  loading.value = true
+  error.value = ''
+  try {
+    const res = await adminApi.users()
+    users.value = Array.isArray(res) ? res : res?.items || []
+  } catch (e) {
+    error.value = e.message || '加载用户失败'
+  } finally {
+    loading.value = false
+  }
+}
+
+async function loadHealth() {
+  loading.value = true
+  error.value = ''
+  try {
+    const res = await adminApi.health()
+    health.value = Array.isArray(res) ? res : res?.items || []
+  } catch (e) {
+    error.value = e.message || '加载健康状态失败'
+  } finally {
+    loading.value = false
+  }
+}
+
+function switchTab(next) {
+  tab.value = next
+  error.value = ''
+  if (next === 'channels') loadChannels()
+  else if (next === 'users') loadUsers()
+  else loadHealth()
+}
+
+function resetChannelForm() {
+  channelForm.name = ''
+  channelForm.provider = ''
+  channelForm.baseUrl = ''
+  channelForm.apiKey = ''
+  channelForm.models = ''
+  channelForm.weight = ''
+  channelForm.status = 'ENABLED'
+  formError.value = ''
+}
+
+function openCreateChannel() {
+  resetChannelForm()
+  editingChannel.value = null
+  showChannelForm.value = true
+}
+
+function openEditChannel(c) {
+  resetChannelForm()
+  editingChannel.value = c
+  channelForm.name = c.name || ''
+  channelForm.provider = c.provider || ''
+  channelForm.baseUrl = c.baseUrl || ''
+  channelForm.apiKey = ''
+  channelForm.models = c.models || ''
+  channelForm.weight = c.weight ?? ''
+  channelForm.status = c.status || 'ENABLED'
+  showChannelForm.value = true
+}
+
+function closeChannelForm() {
+  if (saving.value) return
+  showChannelForm.value = false
+  editingChannel.value = null
+}
+
+async function saveChannel() {
+  formError.value = ''
+  if (!channelForm.name || !channelForm.provider || !channelForm.baseUrl || !channelForm.models) {
+    formError.value = '请填写完整的渠道信息'
+    return
+  }
+  saving.value = true
+  try {
+    const payload = {
+      name: channelForm.name,
+      provider: channelForm.provider,
+      baseUrl: channelForm.baseUrl,
+      models: channelForm.models,
+      weight: channelForm.weight === '' ? 1 : Number(channelForm.weight),
+      status: channelForm.status,
+    }
+    if (channelForm.apiKey || !editingChannel.value) payload.apiKey = channelForm.apiKey
+    if (editingChannel.value) {
+      await adminApi.updateChannel(editingChannel.value.id, payload)
+    } else {
+      await adminApi.createChannel(payload)
+    }
+    showChannelForm.value = false
+    editingChannel.value = null
+    await loadChannels()
+  } catch (e) {
+    formError.value = e.message || '保存失败'
+  } finally {
+    saving.value = false
+  }
+}
+
+async function toggleChannel(c) {
+  const next = c.status === 'ENABLED' ? 'DISABLED' : 'ENABLED'
+  busyId.value = 'ch-' + c.id
+  error.value = ''
+  try {
+    await adminApi.setChannelStatus(c.id, next)
+    await loadChannels()
+  } catch (e) {
+    error.value = e.message || '操作失败'
+  } finally {
+    busyId.value = null
+  }
+}
+
+function openQuota(u) {
+  formError.value = ''
+  quotaUser.value = u
+  quotaForm.quotaLimitMicros = u.quotaLimitMicros ?? ''
+}
+
+async function saveQuota() {
+  if (!quotaUser.value) return
+  formError.value = ''
+  const n = Number(quotaForm.quotaLimitMicros)
+  if (quotaForm.quotaLimitMicros === '' || Number.isNaN(n) || n < 0) {
+    formError.value = '请输入有效的配额上限'
+    return
+  }
+  saving.value = true
+  try {
+    await adminApi.setUserQuota(quotaUser.value.id, Math.round(n))
+    quotaUser.value = null
+    await loadUsers()
+  } catch (e) {
+    formError.value = e.message || '保存失败'
+  } finally {
+    saving.value = false
+  }
+}
+
+async function toggleUser(u) {
+  const next = u.status === 'ACTIVE' ? 'DISABLED' : 'ACTIVE'
+  busyId.value = 'u-' + u.id
+  error.value = ''
+  try {
+    await adminApi.setUserStatus(u.id, next)
+    await loadUsers()
+  } catch (e) {
+    error.value = e.message || '操作失败'
+  } finally {
+    busyId.value = null
+  }
+}
+
+onMounted(loadChannels)
+</script>

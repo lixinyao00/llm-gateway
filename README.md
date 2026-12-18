@@ -1,0 +1,94 @@
+# llm-gateway
+
+面向团队内部的 OpenAI 兼容 API 网关。管理员托管上游凭据，用户使用独立子 Key，在各自的额度内调用多个模型渠道。
+
+![Java 17](https://img.shields.io/badge/Java-17-ED8B00)
+![Spring Boot 3.4](https://img.shields.io/badge/Spring_Boot-3.4-6DB33F)
+![Vue 3](https://img.shields.io/badge/Vue-3-42B883)
+![Redis 7](https://img.shields.io/badge/Redis-7-DC382D)
+![RabbitMQ](https://img.shields.io/badge/RabbitMQ-AMQP-FF6600)
+![License MIT](https://img.shields.io/badge/License-MIT-blue)
+
+```mermaid
+flowchart LR
+    U[用户与管理员] --> SPA[Vue 控制台]
+    SPA -->|JWT · 角色与归属| MVC[Spring MVC]
+    SDK[OpenAI 客户端] -->|虚拟子 Key| GW[网关]
+    GW -->|鉴权缓存 · 滑窗 · 双层预扣| R[(Redis 7 + AOF)]
+    GW -->|OkHttp · 加权与熔断| A[OpenAI 兼容渠道]
+    A -->|JSON 或 SSE + usage| GW
+    GW -->|Lua 结算与待投递事件| R
+    R -->|发送确认| MQ[RabbitMQ]
+    MQ -->|手动 ACK · 幂等事务| DB[(MySQL 8)]
+    MQ -->|重试耗尽| DLQ[死信队列]
+    MVC --> DB
+```
+
+## 联机压测
+
+使用固定延迟的内置 Mock，分别通过同步落库基线和异步审计路径。负载、测量方式和执行结果见 [压测报告](bench/BENCHMARK_REPORT.md)。
+
+## 启动
+
+```bash
+cp .env.example .env
+# 填写 .env 中的空白密钥和密码，可用 openssl rand -hex 32 生成
+docker compose up --build -d --wait
+```
+
+访问 [控制台](http://127.0.0.1:8080)。首次启动以 `ADMIN_USERNAME` 和 `ADMIN_PASSWORD` 创建管理员。管理员在「渠道与监控」添加渠道，填写渠道支持的模型名与 API Base URL，例如 `https://api.deepseek.com/v1`。用户注册后获得 `INITIAL_QUOTA_MICROS` 测试额度，在「我的 API Key」签发子 Key 并保存明文。公开渠道只接受 OpenAI 兼容协议，Ollama 的容器可达地址可使用 `http://host.docker.internal:11434/v1`。
+
+使用内置 Mock 时运行 `docker compose --profile bench up -d mock`，创建渠道时将 Provider 设为 `Mock`，Base URL 填 `http://mock:8090/healthy/v1`，模型名填 `mock-model`。Mock 固定返回两个 Token，支持同步 JSON 和带 usage 的 SSE。
+
+## 接入
+
+```bash
+export GATEWAY_URL=http://127.0.0.1:8080
+# 从控制台复制子 Key 到 GATEWAY_KEY
+curl -fsS "$GATEWAY_URL/v1/models" -H "Authorization: Bearer $GATEWAY_KEY"
+
+curl -fsS -N "$GATEWAY_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $GATEWAY_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"mock-model","messages":[{"role":"user","content":"你好"}],"max_tokens":32,"stream":true}'
+```
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(base_url=os.environ["GATEWAY_URL"] + "/v1", api_key=os.environ["GATEWAY_KEY"])
+response = client.chat.completions.create(
+    model="mock-model", messages=[{"role": "user", "content": "你好"}], max_tokens=32,
+)
+print(response.choices[0].message.content)
+```
+
+## 实现与取舍
+
+- **鉴权。** 控制台 JWT 使用 HS256。账号状态在拦截器内核对。子 Key 仅存 SHA-256 与展示前缀，Redis 对未命中短暂缓存。子 Key 修改、吊销或关联账号状态变更时主动删除缓存。渠道凭据使用 AES-GCM 存储，更换 `APP_JWT_SECRET` 后需要重新录入上游 Key。
+- **限流与配额。** Redis ZSET 使用 Redis 服务端时钟做 60 秒滑动窗口。限流脚本异常时切换到有界进程内窗口，Redis 配额不可用时返回 503。配额同时核对用户与子 Key，MySQL 更新再次施加余额约束。下调用户额度时须先降低超过新上限的子 Key 额度。
+- **计价。** 每个 prompt 或 completion Token 为 1 微元，额度与费用始终用整数表示。上游调用前以请求字节数及输出 Token 上限预扣，成功时按 usage 结算。可信内置 Mock 按固定 2 微元预扣。缺少 usage 时保留估算费用并标记审计。真实费用超出可用额度时扣除剩余可用部分并返回 429，已开始的 SSE 则发送错误数据帧。
+- **路由与连接。** 启用的渠道按模型和权重选路。默认连续三次超时、429 或 5xx 后打开本实例熔断器，30 秒后放行一个探测。SSE 在首帧发送前可切换渠道，首帧发送后保持同一流。写入失败、Servlet 异步超时和已开启流的心跳可触发上游取消。
+- **审计。** 结算和写入 Redis 待投递事件在同一次 Lua 操作内完成。RabbitMQ 确认投递后删除 Redis 待投递事件，消费事务提交后手动 ACK。重复投递通过唯一 request_id 幂等处理。审计失败重试三次后进入 `gateway.audit.dlq`。应用异常退出留下的预扣会在超时后按估算费用结算。Compose 为 Redis 启用 AOF，Redis 和 MySQL 数据卷应一起保留。
+- **账面可见性。** 用户及子 Key 的实时用量包含在途预扣。日志和总览以 MySQL 已提交审计为准。用量页的成功率按已记录的调用计算，鉴权、限流及预扣阶段的拒绝发生在上游调用前。
+
+## 开发与复测
+
+```bash
+mvn -B test                         # H2、Mockito 与内嵌 Lua，测试无需中间件
+(cd frontend && npm ci && npm run build)
+mvn -B -DskipTests package            # 将控制台资源打入 Jar
+```
+
+压测建议使用独立 Compose 项目和默认端口（8080、8081、8090）。脚本会创建临时测试用户、渠道和子 Key，并向 Mock 主渠道注入故障。
+
+```bash
+docker compose -p llm-gateway-bench --profile bench up --build -d --wait
+set -a
+. ./.env
+set +a
+python3 bench/run_bench.py
+docker compose -p llm-gateway-bench --profile bench down
+```
+
+后端按 `auth`、`console`、`gateway`、`billing`、`config`、`mapper` 和 `model` 组织。数据库表定义见 [schema.sql](src/main/resources/schema.sql)，四页控制台位于 [frontend](frontend/)。

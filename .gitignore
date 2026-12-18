@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+.DS_Store
+.idea/
+*.iml
+target/
+node_modules/
+dist/
+src/main/resources/static/
+__pycache__/
+*.pyc

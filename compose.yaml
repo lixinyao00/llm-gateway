@@ -1,0 +1,94 @@
+x-app-env: &app-env
+  DB_URL: jdbc:mysql://mysql:3306/llm_gateway?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true
+  DB_USER: ${DB_USER:-gateway}
+  DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+  REDIS_HOST: redis
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_USER: ${RABBITMQ_USER:-gateway}
+  RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
+  APP_JWT_SECRET: ${APP_JWT_SECRET:?Set APP_JWT_SECRET in .env}
+  ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+  ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}
+  INITIAL_QUOTA_MICROS: ${INITIAL_QUOTA_MICROS:-1000000}
+
+x-app: &app
+  build: .
+  image: llm-gateway:local
+  stop_grace_period: 130s
+  depends_on:
+    mysql: {condition: service_healthy}
+    redis: {condition: service_healthy}
+    rabbitmq: {condition: service_healthy}
+  healthcheck:
+    test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:8080/api/health']
+    interval: 3s
+    timeout: 2s
+    retries: 25
+
+services:
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_DATABASE: llm_gateway
+      MYSQL_USER: ${DB_USER:-gateway}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+    volumes:
+      - mysql:/var/lib/mysql
+    healthcheck:
+      test: [CMD-SHELL, 'mysql -h 127.0.0.1 -u "$$MYSQL_USER" -p"$$MYSQL_PASSWORD" "$$MYSQL_DATABASE" -e "SELECT 1" >/dev/null 2>&1']
+      interval: 4s
+      timeout: 3s
+      retries: 30
+  redis:
+    image: redis:7-alpine
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+    command: [sh, -c, 'exec redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"']
+    volumes:
+      - redis:/data
+    healthcheck:
+      test: [CMD-SHELL, 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -q PONG']
+      interval: 3s
+      timeout: 2s
+      retries: 20
+  rabbitmq:
+    image: rabbitmq:4-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-gateway}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
+    volumes:
+      - rabbitmq:/var/lib/rabbitmq
+    healthcheck:
+      test: [CMD, rabbitmq-diagnostics, -q, check_running]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  app:
+    <<: *app
+    ports: ['127.0.0.1:${APP_PORT:-8080}:8080']
+    environment: *app-env
+  baseline:
+    <<: *app
+    profiles: [bench]
+    ports: ['127.0.0.1:${BASELINE_PORT:-8081}:8080']
+    environment:
+      <<: *app-env
+      BENCH_BASELINE: 'true'
+      AUDIT_RELAY_ENABLED: 'false'
+      SPRING_RABBITMQ_LISTENER_SIMPLE_AUTO_STARTUP: 'false'
+  mock:
+    image: python:3.12-alpine
+    profiles: [bench]
+    command: [python, -u, /mock_upstream.py]
+    environment:
+      MOCK_DELAY_MS: ${MOCK_DELAY_MS:-5}
+    volumes:
+      - ./bench/mock_upstream.py:/mock_upstream.py:ro
+    ports: ['127.0.0.1:${MOCK_PORT:-8090}:8090']
+
+volumes:
+  mysql:
+  redis:
+  rabbitmq:
