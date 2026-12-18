@@ -2,6 +2,8 @@ package dev.llmgateway.billing;
 
 import dev.llmgateway.config.ApiException;
 import dev.llmgateway.config.RedisScripts;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -14,6 +16,7 @@ import java.util.UUID;
 
 @Component
 public class QuotaAccounts {
+    private static final Logger log = LoggerFactory.getLogger(QuotaAccounts.class);
     private static final DefaultRedisScript<Long> CAP = RedisScripts.load("cap");
     private final StringRedisTemplate redis;
 
@@ -40,28 +43,38 @@ public class QuotaAccounts {
 
     // Lower the Redis cap while the MySQL row is locked. Publish increases only after commit.
     public void changeCap(String account, long used, long before, long after, long version) {
-        if (before == after) {
-            return;
-        }
         var token = UUID.randomUUID().toString();
-        if (after < before) {
+        if (before == after) {
+            // With the SQL row locked, a same-value update can repair a provisional cap after rollback.
             apply(account, "install", used, after, version + 1, token);
+            return;
         }
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCommit() {
                 if (after > before) {
-                    apply(account, "install", used, after, version + 1, token);
+                    try {
+                        apply(account, "install", used, after, version + 1, token);
+                    } catch (DataAccessException unavailable) {
+                        log.warn("Quota raise for {} will synchronize on the next fresh key authorization", account);
+                    }
                 }
             }
 
             @Override
             public void afterCompletion(int status) {
                 if (status == STATUS_ROLLED_BACK && after < before) {
-                    apply(account, "rollback", used, before, version, token);
+                    try {
+                        apply(account, "rollback", used, before, version, token);
+                    } catch (DataAccessException unavailable) {
+                        log.warn("Quota change rollback for {} needs a fresh DB revision or a same-value quota update", account);
+                    }
                 }
             }
         });
+        if (after < before) {
+            apply(account, "install", used, after, version + 1, token);
+        }
     }
 
     private void apply(String account, String operation, long used, long limit, long version, String token) {

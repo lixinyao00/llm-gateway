@@ -45,19 +45,21 @@ public class UserService {
         return UserView.from(user, quota.usage(QuotaAccounts.user(user.id)));
     }
 
-    @Transactional
+    @Transactional(timeout = 10)
     public UserView changeQuota(long id, long limit) {
         SysUser user = requireLocked(id);
         long previous = user.quotaLimitMicros;
+        List<VirtualApiKey> owned = owned(id);
         if (limit == previous) {
+            quota.changeCap(QuotaAccounts.user(id), user.quotaUsedMicros, previous, limit, user.version);
+            authenticator.invalidateOnChange(owned.stream().map(key -> key.keyHash).toList());
             return view(user);
         }
-        List<VirtualApiKey> owned = owned(id);
         if (owned.stream().anyMatch(key -> key.quotaLimitMicros > limit)) {
             throw new ApiException(409, "quota_conflict", "Limit is below an existing API key limit");
         }
         quota.changeCap(QuotaAccounts.user(id), user.quotaUsedMicros, previous, limit, user.version);
-        KeyService.invalidateOnCommit(authenticator, owned.stream().map(key -> key.keyHash).toList());
+        authenticator.invalidateOnChange(owned.stream().map(key -> key.keyHash).toList());
         if (users.changeQuota(id, limit, user.version) != 1) {
             throw new ApiException(409, "quota_conflict", "Limit is below recorded quota usage");
         }
@@ -72,7 +74,7 @@ public class UserService {
         return view(user);
     }
 
-    @Transactional
+    @Transactional(timeout = 10)
     public UserView changeStatus(long actorId, long id, String status) {
         if (!List.of("ACTIVE", "DISABLED").contains(status)) {
             throw ApiException.invalid("Invalid user status");
@@ -81,7 +83,7 @@ public class UserService {
             throw ApiException.invalid("Cannot disable the current administrator");
         }
         SysUser user = requireLocked(id);
-        KeyService.invalidateOnCommit(authenticator, owned(id).stream().map(key -> key.keyHash).toList());
+        authenticator.invalidateOnChange(owned(id).stream().map(key -> key.keyHash).toList());
         users.update(null, new UpdateWrapper<SysUser>().eq("id", id).set("status", status)
                 .set("updated_at", Instant.now()).setSql("version = version + 1"));
         user.status = status;

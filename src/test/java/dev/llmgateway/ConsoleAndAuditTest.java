@@ -82,9 +82,15 @@ class ConsoleAndAuditTest {
                     List<String> names = call.getArgument(1);
                     return cache.replace(names.get(0), call.getArgument(2), call.getArgument(3)) ? 1L : 0L;
                 });
-        when(redis.delete(anyCollection())).thenAnswer(call -> {
-            List<String> names = call.getArgument(0);
-            names.forEach(cache::remove);
+        when(redis.execute(any(RedisScript.class), anyList(), anyString())).thenAnswer(call -> {
+            RedisScript<Long> script = call.getArgument(0);
+            List<String> names = call.getArgument(1);
+            String marker = call.getArgument(2);
+            if (script.getScriptAsString().contains("redis.call('SET'")) {
+                names.forEach(name -> cache.put(name, marker));
+            } else {
+                names.forEach(name -> cache.remove(name, marker));
+            }
             return (long) names.size();
         });
     }

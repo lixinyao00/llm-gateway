@@ -9,6 +9,7 @@ import dev.llmgateway.billing.QuotaService;
 import dev.llmgateway.config.ApiErrors;
 import dev.llmgateway.config.ApiException;
 import dev.llmgateway.config.AppProperties;
+import dev.llmgateway.model.UpstreamChannel;
 import okhttp3.Call;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
@@ -27,10 +28,12 @@ import org.springframework.web.context.request.async.DeferredResult;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicReference;
@@ -39,6 +42,8 @@ import java.util.concurrent.atomic.AtomicReference;
 public class ChatProxy {
     private static final Logger log = LoggerFactory.getLogger(ChatProxy.class);
     private static final MediaType JSON = MediaType.get("application/json");
+    private static final org.springframework.http.MediaType UTF8_SSE =
+            new org.springframework.http.MediaType("text", "event-stream", StandardCharsets.UTF_8);
     private static final long REQUEST_TIMEOUT_MS = 120_000;
     private final ChannelRouter router;
     private final ChannelSecrets secrets;
@@ -114,7 +119,7 @@ public class ChatProxy {
             this.reserved = reserved;
         }
 
-        private void run(List<dev.llmgateway.model.UpstreamChannel> remaining) {
+        private void run(List<UpstreamChannel> remaining) {
             String body;
             try {
                 body = exchange(remaining);
@@ -129,7 +134,7 @@ public class ChatProxy {
             finish(body, null);
         }
 
-        private String exchange(List<dev.llmgateway.model.UpstreamChannel> remaining) {
+        private String exchange(List<UpstreamChannel> remaining) {
             ChannelRouter.Attempt attempt;
             while (!cancelled && (attempt = router.next(remaining)) != null) {
                 var channel = attempt.channel();
@@ -192,13 +197,13 @@ public class ChatProxy {
                 throw new IOException("Upstream JSON is too large");
             }
             String body = source.readUtf8();
-            usage(body);
+            readCompletion(body);
             consumed = true;
             return body;
         }
 
         private String stream(Response response) throws IOException {
-            if (!response.header("Content-Type", "").toLowerCase(java.util.Locale.ROOT).startsWith("text/event-stream")) {
+            if (!response.header("Content-Type", "").toLowerCase(Locale.ROOT).startsWith("text/event-stream")) {
                 throw new IOException("Upstream did not return SSE");
             }
             BufferedSource source = response.body().source();
@@ -220,7 +225,7 @@ public class ChatProxy {
                             }
                             return null;
                         }
-                        usage(payload);
+                        readCompletion(payload);
                         consumed = true;
                         startStream();
                         frame.data(payload, org.springframework.http.MediaType.TEXT_PLAIN);
@@ -255,7 +260,7 @@ public class ChatProxy {
             throw new IOException("Client disconnected");
         }
 
-        private void usage(String payload) throws IOException {
+        private void readCompletion(String payload) throws IOException {
             JsonNode tree = json.readTree(payload);
             if (tree == null || !tree.isObject() || tree.hasNonNull("error")) {
                 throw new IOException("Invalid upstream completion");
@@ -263,7 +268,15 @@ public class ChatProxy {
             JsonNode usage = tree.path("usage");
             JsonNode prompt = usage.path("prompt_tokens");
             JsonNode completion = usage.path("completion_tokens");
-            if (validTokens(prompt) && validTokens(completion)) {
+            boolean hasUsage = validTokens(prompt) && validTokens(completion);
+            JsonNode choices = tree.path("choices");
+            boolean content = choices.isArray() && !choices.isEmpty()
+                    && choices.get(0).path(chat.stream() ? "delta" : "message").isObject();
+            boolean usageFrame = chat.stream() && emitter != null && choices.isArray() && choices.isEmpty() && hasUsage;
+            if (!content && !usageFrame) {
+                throw new IOException("Invalid upstream completion choices");
+            }
+            if (hasUsage) {
                 promptTokens = prompt.longValue();
                 completionTokens = completion.longValue();
             }
@@ -282,7 +295,7 @@ public class ChatProxy {
             stream.onError(error -> cancel());
             emitter = stream;
             if (!result.setResult(ResponseEntity.ok().header("Cache-Control", "no-cache")
-                    .header("X-Accel-Buffering", "no").contentType(org.springframework.http.MediaType.TEXT_EVENT_STREAM)
+                    .header("X-Accel-Buffering", "no").contentType(UTF8_SSE)
                     .body(stream))) {
                 cancel();
                 throw new IOException("Client disconnected before SSE");

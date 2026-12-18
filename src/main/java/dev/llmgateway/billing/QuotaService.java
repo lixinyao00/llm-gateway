@@ -42,8 +42,8 @@ public class QuotaService {
             Long result = redis.execute(RESERVE,
                     List.of(QuotaAccounts.user(identity.userId()), QuotaAccounts.key(identity.keyId()), PENDING, DEADLINES),
                     recovery.requestId(), number(recovery.costMicros()), number(identity.userUsed()),
-                    number(identity.userLimit()), number(identity.keyUsed()), number(identity.keyLimit()),
-                    encode(recovery), number(Instant.now().plusSeconds(300).toEpochMilli()));
+                    number(identity.userLimit()), number(identity.userVersion()), number(identity.keyUsed()),
+                    number(identity.keyLimit()), number(identity.keyVersion()), encode(recovery), number(Instant.now().plusSeconds(300).toEpochMilli()));
             if (!Long.valueOf(1).equals(result)) {
                 throw new ApiException(429, "insufficient_quota", "User or API key quota exhausted");
             }

@@ -83,7 +83,7 @@
                 </td>
                 <td>
                   <div class="actions">
-                    <button class="btn-link" type="button" :disabled="k.status !== 'ACTIVE'" @click="openEdit(k)">编辑</button>
+                    <button class="btn-link" type="button" @click="openEdit(k)">编辑</button>
                     <button
                       v-if="k.status === 'ACTIVE'"
                       class="btn-link danger"

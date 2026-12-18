@@ -63,6 +63,21 @@ class RedisScriptTest {
     }
 
     @Test
+    void freshDbSnapshotRepairsMissedRaiseAndStaleAuthorizationCannotUndoDecrease() {
+        ScriptRedis redis = new ScriptRedis();
+        var keys = List.of("user", "key", "pending", "deadlines");
+        assertThat(redis.run("reserve", keys, "first", "10", "0", "100", "1", "0", "10", "1",
+                "{\"costMicros\":10}", "300")).isEqualTo(1);
+        assertThat(redis.run("reserve", keys, "raise", "2", "0", "100", "1", "0", "20", "2",
+                "{\"costMicros\":2}", "300")).isEqualTo(1);
+        assertThat(redis.hash("key").get("cap").tolong()).isEqualTo(20);
+        assertThat(redis.run("cap", List.of("key"), "install", "0", "12", "3", "lower")).isEqualTo(1);
+        assertThat(redis.run("reserve", keys, "stale", "1", "0", "100", "1", "0", "20", "2",
+                "{\"costMicros\":1}", "300")).isZero();
+        assertThat(redis.hash("key").get("cap").tolong()).isEqualTo(12);
+    }
+
+    @Test
     void zsetWindowRemovesBoundaryAndRejectsExcess() {
         ScriptRedis redis = new ScriptRedis();
         assertThat(redis.run("rate", List.of("window"), "2", "a")).isEqualTo(1);
@@ -75,7 +90,7 @@ class RedisScriptTest {
 
     private static long reserve(ScriptRedis redis, String key, String id, int cost) {
         return redis.run("reserve", List.of("user", key, "pending", "deadlines"), id, "" + cost,
-                "0", "100", "0", "100", "{\"costMicros\":" + cost + "}", "300");
+                "0", "100", "0", "0", "100", "0", "{\"costMicros\":" + cost + "}", "300");
     }
 
     private static long settle(ScriptRedis redis, String key, String id, int cost) {

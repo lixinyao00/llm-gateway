@@ -14,8 +14,6 @@ import dev.llmgateway.model.SysUser;
 import dev.llmgateway.model.VirtualApiKey;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.security.SecureRandom;
 import java.time.Instant;
@@ -71,7 +69,7 @@ public class KeyService {
                 .stream().map(key -> KeyView.from(key, quota.usage(QuotaAccounts.key(key.id)))).toList();
     }
 
-    @Transactional
+    @Transactional(timeout = 10)
     public KeyView update(ConsolePrincipal actor, long id, ObjectNode input) {
         VirtualApiKey existing = keys.selectById(id);
         if (existing == null) {
@@ -92,22 +90,14 @@ public class KeyService {
             }
             key.status = status;
         }
-        invalidateOnCommit(authenticator, List.of(key.keyHash));
-        quota.changeCap(QuotaAccounts.key(key.id), key.quotaUsedMicros, before, key.quotaLimitMicros, key.version);
+        authenticator.invalidateOnChange(List.of(key.keyHash));
+        if (input.has("quotaLimitMicros")) {
+            quota.changeCap(QuotaAccounts.key(key.id), key.quotaUsedMicros, before, key.quotaLimitMicros, key.version);
+        }
         if (keys.change(key) != 1) {
             throw new ApiException(409, "quota_conflict", "Limit is below recorded quota usage");
         }
         return KeyView.from(key, quota.usage(QuotaAccounts.key(id)));
-    }
-
-    static void invalidateOnCommit(KeyAuthenticator authenticator, List<String> hashes) {
-        authenticator.invalidate(hashes);
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                authenticator.invalidate(hashes);
-            }
-        });
     }
 
     private static void apply(VirtualApiKey key, ObjectNode input, long userLimit) {

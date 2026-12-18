@@ -12,7 +12,6 @@ RUN VITE_BUILD_DIR=dist npm run build
 FROM ${MAVEN_IMAGE} AS backend
 WORKDIR /app
 COPY pom.xml ./
-RUN mvn -B -q dependency:go-offline
 COPY src/main ./src/main
 COPY --from=frontend /frontend/dist ./src/main/resources/static
 RUN mvn -B -DskipTests package

@@ -26,7 +26,14 @@ flowchart LR
 
 ## 联机压测
 
-使用固定延迟的内置 Mock，分别通过同步落库基线和异步审计路径。负载、测量方式和执行结果见 [压测报告](bench/BENCHMARK_REPORT.md)。
+Apple Silicon 上的 Colima Docker（4 vCPU、6 GiB），真实 MySQL、Redis、RabbitMQ，Mock 固定延迟 5 ms。两组各 50 并发、2,000 请求。
+
+| 模式 | 成功 / 总数 | QPS | Avg ms | P50 ms | P95 ms | P99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 直查 DB + 同步落库 | 2000 / 2000 | 382.13 | 129.71 | 115.63 | 244.29 | 331.68 |
+| Redis 鉴权 + RabbitMQ 异步落库 | 2000 / 2000 | 948.41 | 51.99 | 39.86 | 132.10 | 205.50 |
+
+100 并发争抢 50 次调用额度，50 次成功、150 次配额拒绝、透支 0 微元。主渠道注入 500 后，13 次调用全部由备用渠道完成。[压测报告](bench/BENCHMARK_REPORT.md)
 
 ## 启动
 
@@ -36,7 +43,7 @@ cp .env.example .env
 docker compose up --build -d --wait
 ```
 
-访问 [控制台](http://127.0.0.1:8080)。首次启动以 `ADMIN_USERNAME` 和 `ADMIN_PASSWORD` 创建管理员。管理员在「渠道与监控」添加渠道，填写渠道支持的模型名与 API Base URL，例如 `https://api.deepseek.com/v1`。用户注册后获得 `INITIAL_QUOTA_MICROS` 测试额度，在「我的 API Key」签发子 Key 并保存明文。公开渠道只接受 OpenAI 兼容协议，Ollama 的容器可达地址可使用 `http://host.docker.internal:11434/v1`。
+访问 [控制台](http://127.0.0.1:8080)。首次启动以 `ADMIN_USERNAME` 和 `ADMIN_PASSWORD` 创建管理员。管理员在「渠道与监控」添加渠道，填写渠道支持的模型名与 API Base URL，例如 `https://api.deepseek.com/v1`。用户注册后获得 `INITIAL_QUOTA_MICROS` 测试额度，在「我的 API Key」签发子 Key 并保存明文。网关使用 OpenAI 兼容协议，Ollama 的容器可达地址可使用 `http://host.docker.internal:11434/v1`。
 
 使用内置 Mock 时运行 `docker compose --profile bench up -d mock`，创建渠道时将 Provider 设为 `Mock`，Base URL 填 `http://mock:8090/healthy/v1`，模型名填 `mock-model`。Mock 固定返回两个 Token，支持同步 JSON 和带 usage 的 SSE。
 
@@ -44,7 +51,7 @@ docker compose up --build -d --wait
 
 ```bash
 export GATEWAY_URL=http://127.0.0.1:8080
-# 从控制台复制子 Key 到 GATEWAY_KEY
+export GATEWAY_KEY=sk-gw-REPLACE_WITH_YOUR_KEY
 curl -fsS "$GATEWAY_URL/v1/models" -H "Authorization: Bearer $GATEWAY_KEY"
 
 curl -fsS -N "$GATEWAY_URL/v1/chat/completions" \
@@ -65,11 +72,11 @@ print(response.choices[0].message.content)
 
 ## 实现与取舍
 
-- **鉴权。** 控制台 JWT 使用 HS256。账号状态在拦截器内核对。子 Key 仅存 SHA-256 与展示前缀，Redis 对未命中短暂缓存。子 Key 修改、吊销或关联账号状态变更时主动删除缓存。渠道凭据使用 AES-GCM 存储，更换 `APP_JWT_SECRET` 后需要重新录入上游 Key。
-- **限流与配额。** Redis ZSET 使用 Redis 服务端时钟做 60 秒滑动窗口。限流脚本异常时切换到有界进程内窗口，Redis 配额不可用时返回 503。配额同时核对用户与子 Key，MySQL 更新再次施加余额约束。下调用户额度时须先降低超过新上限的子 Key 额度。
+- **鉴权。** 控制台 JWT 使用 HS256。账号状态在拦截器内核对。子 Key 仅存 SHA-256 与展示前缀，Redis 对未命中短暂缓存。子 Key 修改、吊销或关联账号状态变更时主动失效缓存，变更期间的查询直接读库。渠道凭据使用 AES-GCM 存储，更换 `APP_JWT_SECRET` 后需要重新录入上游 Key。
+- **限流与配额。** Redis ZSET 使用 Redis 服务端时钟做 60 秒滑动窗口。限流脚本异常时切换到有界进程内窗口，Redis 配额不可用时返回 503。配额同时核对用户与子 Key，MySQL 更新再次施加余额约束。下调用户额度时须先降低超过新上限的子 Key 额度。提额后的 Redis 更新即使暂时失败，新鉴权读到的数据库版本也能修正限值。
 - **计价。** 每个 prompt 或 completion Token 为 1 微元，额度与费用始终用整数表示。上游调用前以请求字节数及输出 Token 上限预扣，成功时按 usage 结算。可信内置 Mock 按固定 2 微元预扣。缺少 usage 时保留估算费用并标记审计。真实费用超出可用额度时扣除剩余可用部分并返回 429，已开始的 SSE 则发送错误数据帧。
 - **路由与连接。** 启用的渠道按模型和权重选路。默认连续三次超时、429 或 5xx 后打开本实例熔断器，30 秒后放行一个探测。SSE 在首帧发送前可切换渠道，首帧发送后保持同一流。写入失败、Servlet 异步超时和已开启流的心跳可触发上游取消。
-- **审计。** 结算和写入 Redis 待投递事件在同一次 Lua 操作内完成。RabbitMQ 确认投递后删除 Redis 待投递事件，消费事务提交后手动 ACK。重复投递通过唯一 request_id 幂等处理。审计失败重试三次后进入 `gateway.audit.dlq`。应用异常退出留下的预扣会在超时后按估算费用结算。Compose 为 Redis 启用 AOF，Redis 和 MySQL 数据卷应一起保留。
+- **审计。** 结算和写入 Redis 待投递事件在同一次 Lua 操作内完成。RabbitMQ 确认投递后删除 Redis 待投递事件，消费事务提交后手动 ACK。重复投递通过唯一 request_id 幂等处理。消费最多尝试三次，随后进入 `gateway.audit.dlq`。故障恢复后，运维可通过 [RabbitMQ Shovel](https://www.rabbitmq.com/docs/shovel-dynamic) 将可恢复的消息投回 `gateway.audit`，保持原 request_id 并使用发布确认。应用异常退出留下的预扣会在超时后按估算费用结算。Compose 为 Redis 启用 AOF，Redis 和 MySQL 数据卷应一起保留。
 - **账面可见性。** 用户及子 Key 的实时用量包含在途预扣。日志和总览以 MySQL 已提交审计为准。用量页的成功率按已记录的调用计算，鉴权、限流及预扣阶段的拒绝发生在上游调用前。
 
 ## 开发与复测

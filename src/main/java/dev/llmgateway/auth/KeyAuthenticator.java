@@ -8,10 +8,14 @@ import dev.llmgateway.config.AppProperties;
 import dev.llmgateway.mapper.SysUserMapper;
 import dev.llmgateway.mapper.VirtualApiKeyMapper;
 import dev.llmgateway.model.VirtualApiKey;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -21,9 +25,26 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 @Component
 public class KeyAuthenticator {
+    private static final Logger log = LoggerFactory.getLogger(KeyAuthenticator.class);
+    private static final Pattern KEY_FORM = Pattern.compile("sk-gw-[a-zA-Z0-9_-]{43}");
+    private static final DefaultRedisScript<Long> BLOCK_FILL = new DefaultRedisScript<>("""
+            for _, key in ipairs(KEYS) do
+                redis.call('SET', key, ARGV[1], 'EX', 30)
+            end
+            return #KEYS
+            """, Long.class);
+    private static final DefaultRedisScript<Long> CLEAR_BLOCK = new DefaultRedisScript<>("""
+            for _, key in ipairs(KEYS) do
+                if redis.call('GET', key) == ARGV[1] then
+                    redis.call('DEL', key)
+                end
+            end
+            return #KEYS
+            """, Long.class);
     private static final DefaultRedisScript<Long> FILL = new DefaultRedisScript<>("""
             if redis.call('GET', KEYS[1]) == ARGV[1] then
                 redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
@@ -52,7 +73,7 @@ public class KeyAuthenticator {
             throw ApiException.unauthorized();
         }
         String raw = header.substring(7);
-        if (!raw.matches("sk-gw-[a-zA-Z0-9_-]{43}")) {
+        if (!KEY_FORM.matcher(raw).matches()) {
             throw ApiException.unauthorized();
         }
         String hash = hash(raw);
@@ -103,13 +124,28 @@ public class KeyAuthenticator {
             return null;
         }
         return new KeyIdentity(key.id, user.id, key.allowedModels, key.rpmLimit,
-                key.quotaLimitMicros, key.quotaUsedMicros, user.quotaLimitMicros, user.quotaUsedMicros, key.expiresAt);
+                key.quotaLimitMicros, key.quotaUsedMicros, key.version,
+                user.quotaLimitMicros, user.quotaUsedMicros, user.version, key.expiresAt);
     }
 
-    public void invalidate(List<String> hashes) {
-        if (!hashes.isEmpty()) {
-            redis.delete(hashes.stream().map(KeyAuthenticator::cacheKey).toList());
+    public void invalidateOnChange(List<String> hashes) {
+        if (hashes.isEmpty()) {
+            return;
         }
+        var cacheKeys = hashes.stream().map(KeyAuthenticator::cacheKey).toList();
+        String marker = "~change:" + UUID.randomUUID();
+        // A reader may still query MySQL during the edit. It must not cache the old row.
+        redis.execute(BLOCK_FILL, cacheKeys, marker);
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCompletion(int status) {
+                try {
+                    redis.execute(CLEAR_BLOCK, cacheKeys, marker);
+                } catch (DataAccessException unavailable) {
+                    log.warn("API key cache fill remains suspended until the change marker expires");
+                }
+            }
+        });
     }
 
     public static String hash(String raw) {

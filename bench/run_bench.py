@@ -100,6 +100,7 @@ def main():
     parser.add_argument("--baseline", default=os.getenv("BASELINE_URL", "http://127.0.0.1:8081"))
     parser.add_argument("--mock-control", default=os.getenv("MOCK_CONTROL_URL", "http://127.0.0.1:8090"))
     parser.add_argument("--mock-internal", default=os.getenv("MOCK_INTERNAL_URL", "http://mock:8090"))
+    parser.add_argument("--environment", help="Record the application host or container resources in the report")
     parser.add_argument("--report", type=Path, default=Path(__file__).with_name("BENCHMARK_REPORT.md"))
     args = parser.parse_args()
     gateway, baseline, mock = map(Client, (args.gateway, args.baseline, args.mock_control))
@@ -114,6 +115,9 @@ def main():
         "- 基线直查 MySQL 鉴权并同步落库，优化组使用 Redis 鉴权缓存和 RabbitMQ 异步落库。"
         "两组共用 Redis 限流、配额脚本和相同 Mock",
     ]
+
+    if args.environment:
+        lines.append(f"- 应用环境 {args.environment}")
 
     def channel(model, path, weight, suffix):
         return gateway.ok("/api/admin/channels", admin, {
@@ -130,6 +134,7 @@ def main():
 
     error = None
     try:
+        require(gateway.url != baseline.url, "Baseline and optimized gateway must use distinct URLs")
         gateway.ok("/api/health")
         baseline.ok("/api/health")
         delay = mock.ok("/healthz")["delayMs"]
