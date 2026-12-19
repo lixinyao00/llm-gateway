@@ -16,6 +16,52 @@
         <button class="btn btn-primary" type="button" @click="openCreate">+ 新建 API Key</button>
       </div>
 
+      <!-- 接入信息：Base URL 与最小 curl 示例（仅占位符，不含明文 Key） -->
+      <div class="card" style="margin-bottom: 16px">
+        <div class="card-head">
+          <h2 class="card-title">接入信息</h2>
+          <span class="muted small">调用需要你的 API Key 与模型 ID（Model）</span>
+        </div>
+        <div class="card-body" style="display: flex; flex-direction: column; gap: 12px">
+          <div class="field">
+            <label for="gateway-base-url">Base URL</label>
+            <div class="copy-row">
+              <input id="gateway-base-url" class="input mono" type="text" readonly :value="baseUrl" />
+              <button class="btn btn-sm" type="button" @click="copyBaseUrl">{{ baseCopied ? '已复制' : '复制 Base URL' }}</button>
+            </div>
+            <span class="hint">OpenAI 兼容客户端将 Base URL 设为上述地址；路径前缀 {{ basePath }} 来自当前网关配置。</span>
+          </div>
+          <div class="field">
+            <label for="gateway-curl">最小 curl 示例</label>
+            <pre id="gateway-curl" class="code-box">{{ curlExample }}</pre>
+            <div class="copy-row" style="justify-content: flex-start">
+              <button class="btn btn-sm" type="button" @click="copyCurl">{{ curlCopied ? '已复制' : '复制示例' }}</button>
+              <span class="hint">
+                请将 <code>{{ KEY_PLACEHOLDER }}</code> 替换为你的 API Key，将 <code>{{ MODEL_PLACEHOLDER }}</code> 替换为可用模型 ID，例如
+                <template v-if="availableModels.length">
+                  <span v-for="m in availableModels.slice(0, 3)" :key="m.id" class="tag">{{ m.id }}</span>
+                </template>
+                <template v-else>具体模型名</template>
+              </span>
+            </div>
+          </div>
+          <div>
+            <div class="small muted" style="margin-bottom: 6px">当前模型目录</div>
+            <div v-if="!catalogModels.length" class="alert alert-error">
+              网关尚未配置任何可用模型，请联系管理员在渠道中添加模型后再签发或调用。
+            </div>
+            <div v-else-if="!availableModels.length" class="alert alert-warn">
+              当前所有模型均暂不可用（已禁用或上游不可用），新请求将无法成功，请等待管理员恢复渠道或模型。
+            </div>
+            <div v-else class="tag-list">
+              <span v-for="m in catalogModels" :key="m.id" class="tag" :class="{ 'tag-off': m.status !== 'AVAILABLE' }">
+                {{ m.id }} · {{ modelStatusLabel(m.status) }}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div v-if="error" class="alert alert-error" style="margin-bottom: 14px">{{ error }}</div>
 
       <div class="card">
@@ -49,9 +95,9 @@
                 <th v-if="isAdmin">用户</th>
                 <th>名称</th>
                 <th>密钥前缀</th>
-                <th>允许模型</th>
+                <th>当前可用模型</th>
                 <th class="num">RPM 限制</th>
-                <th class="num">已用 / 配额</th>
+                <th class="num">已用 / 上限</th>
                 <th>过期时间</th>
                 <th>状态</th>
                 <th>操作</th>
@@ -72,27 +118,35 @@
                 <td>{{ k.keyName || '—' }}</td>
                 <td class="mono nowrap">{{ k.keyPrefix }}…</td>
                 <td>
-                  <template v-if="parseModels(k.allowedModels).length">
-                    <span v-for="m in parseModels(k.allowedModels)" :key="m" class="tag">{{ m }}</span>
+                  <template v-if="keyModelView(k).models.length">
+                    <span v-for="m in keyModelView(k).models" :key="m" class="tag">{{ m }}</span>
                   </template>
-                  <span v-else class="badge badge-success plain">全部模型</span>
+                  <span v-else-if="keyModelView(k).all && availableModels.length" class="badge badge-success plain">全部模型</span>
+                  <span v-else class="badge badge-warn plain">无可用模型</span>
+                  <div v-if="keyModelView(k).unavailableCount" class="muted small" style="margin-top: 2px">
+                    另含 {{ keyModelView(k).unavailableCount }} 个暂不可用或未列出的模型
+                  </div>
                 </td>
                 <td class="num">{{ k.rpmLimit ?? '不限' }}</td>
                 <td class="num nowrap">
                   {{ fmtMicros(k.quotaUsedMicros) }}
-                  <span class="muted">/ {{ k.quotaLimitMicros == null ? '不限' : fmtMicros(k.quotaLimitMicros) }}</span>
+                  <span class="muted">/ {{ k.quotaLimitMicros == null ? '按账号总额度' : fmtMicros(k.quotaLimitMicros) }}</span>
                 </td>
-                <td class="nowrap">{{ k.expiresAt ? fmtTime(k.expiresAt) : '永不过期' }}</td>
+                <td class="nowrap">
+                  <span :class="{ 'text-danger': effectiveStatusOf(k) === 'EXPIRED' }">
+                    {{ k.expiresAt ? fmtTime(k.expiresAt) : '永不过期' }}
+                  </span>
+                </td>
                 <td>
-                  <span class="badge" :class="k.status === 'ACTIVE' ? 'badge-success' : 'badge-danger'">
-                    {{ k.status === 'ACTIVE' ? '启用' : '已撤销' }}
+                  <span class="badge" :class="keyStatusClass(effectiveStatusOf(k))">
+                    {{ keyStatusLabel(effectiveStatusOf(k)) }}
                   </span>
                 </td>
                 <td>
                   <div class="actions">
                     <button class="btn-link" type="button" @click="openEdit(k)">编辑</button>
                     <button
-                      v-if="k.status === 'ACTIVE'"
+                      v-if="effectiveStatusOf(k) === 'ACTIVE'"
                       class="btn-link danger"
                       type="button"
                       :disabled="busyId === k.id"
@@ -114,17 +168,49 @@
           <label for="key-name">名称</label>
           <input id="key-name" v-model.trim="form.keyName" class="input" type="text" placeholder="例如：生产环境" required />
         </div>
+
         <div class="field">
           <label for="key-models">允许的模型</label>
+          <div v-if="!catalogModels.length" class="alert alert-error">
+            网关尚未配置任何模型，请联系管理员添加渠道后再设置模型范围。
+          </div>
+          <div v-else-if="!availableModels.length" class="alert alert-warn">
+            当前没有可用模型（全部禁用或不可用）；仍可保存模型授权，但恢复前调用不会成功。
+          </div>
+          <div v-if="availableModels.length" class="chip-list">
+            <button
+              v-for="m in availableModels"
+              :key="m.id"
+              type="button"
+              class="chip"
+              :class="{ active: selectedModels.includes(m.id) }"
+              :title="selectedModels.includes(m.id) ? '点击取消选择' : '点击加入授权'"
+              @click="toggleModel(m.id)"
+            >{{ m.id }}</button>
+            <button v-if="selectedModels.length" type="button" class="btn-link small" @click="clearModels">清空（允许全部）</button>
+          </div>
+          <div v-if="unavailableCatalogModels.length" class="muted small">
+            目录中暂不可用：
+            <span v-for="m in unavailableCatalogModels" :key="m.id" class="tag tag-off">{{ m.id }} · {{ modelStatusLabel(m.status) }}</span>
+          </div>
           <input
             id="key-models"
-            v-model.trim="form.allowedModels"
-            class="input"
+            v-model="form.allowedModels"
+            class="input mono"
             type="text"
-            placeholder="gpt-4o,claude-sonnet-4"
+            :placeholder="availableModels.length ? '从上方选择，或手动输入模型 ID' : '暂无可用模型，可手动输入模型 ID'"
           />
-          <span class="hint">多个模型用英文逗号分隔；留空表示允许全部模型。</span>
+          <span class="hint">
+            多个模型用英文逗号分隔；留空表示允许全部模型。支持中文逗号/顿号输入，保存时会自动规范化为英文逗号并去重。
+          </span>
+          <span v-if="hasChineseComma(form.allowedModels)" class="hint" style="color: var(--warn)">
+            检测到中文逗号或顿号，保存时会自动替换为英文逗号。
+          </span>
+          <span v-if="editing && preservedLegacyModels.length" class="hint">
+            该 Key 已授权的以下模型不在当前可用目录中：{{ preservedLegacyModels.join('、') }}；未手动移除前会保留。
+          </span>
         </div>
+
         <div class="row-2">
           <div class="field">
             <label for="key-rpm">RPM 限制</label>
@@ -132,15 +218,34 @@
             <span class="hint">{{ editing ? '留空将还原为默认 60 RPM。' : '留空使用服务端默认 60 RPM。' }}</span>
           </div>
           <div class="field">
-            <label for="key-quota">配额上限（micros）</label>
-            <input id="key-quota" v-model="form.quotaLimitMicros" class="input" type="number" min="0" placeholder="按用户总额度" />
-            <span class="hint">{{ form.quotaLimitMicros !== '' ? '≈ ' + fmtMicros(form.quotaLimitMicros) : '1 元 = 1,000,000 micros' }}</span>
+            <label for="key-quota">额度上限（micros）</label>
+            <input id="key-quota" v-model="form.quotaLimitMicros" class="input" type="number" min="0" step="1" :placeholder="quotaPlaceholder" />
+            <span class="hint" v-if="form.quotaLimitMicros !== '' && !quotaFormatInvalid">
+              ≈ {{ fmtMicros(form.quotaLimitMicros) }}
+            </span>
+            <span class="hint">
+              <template v-if="ownQuotaLimit != null">
+                留空将按当前账号总额度 {{ fmtMicros(ownQuotaLimit) }} 设定为一个固定上限；之后账号提额时不会自动跟随，需要手动修改该 Key 的上限。
+              </template>
+              <template v-else>
+                留空将按该 Key 所属账号当前总额度设定为一个固定上限；之后提额需要手动修改。
+              </template>
+            </span>
+            <span v-if="ownQuotaLimit != null" class="hint">自身 Key 的上限不能超过你当前的账号总额度。</span>
+            <span v-else-if="isAdmin && editing" class="hint">上限由后端按该用户额度与约束校验。</span>
           </div>
         </div>
         <div class="field">
-          <label for="key-expires">过期时间（可选）</label>
+          <label for="key-expires">过期时间（本地时间，可选）</label>
           <input id="key-expires" v-model="form.expiresAt" class="input" type="datetime-local" />
           <span class="hint">留空表示永不过期。</span>
+          <span v-if="expiryPastWarning" class="alert alert-error" style="padding: 6px 10px">
+            {{
+              expiryTouched
+                ? '所选过期时间早于当前时间：保存后该 Key 将立即处于「已过期」状态，无法调用。请改为未来时间或留空。'
+                : '该 Key 已过期（过期时间早于当前时间）。修改其他字段可以正常保存；如需恢复使用，请将过期时间改为未来时间。'
+            }}
+          </span>
         </div>
 
         <div v-if="formError" class="alert alert-error">{{ formError }}</div>
@@ -156,17 +261,40 @@
     </Modal>
 
     <!-- 新建成功后展示密钥 -->
-    <Modal v-if="created" title="API Key 已创建" @close="created = null">
+    <Modal v-if="created" title="API Key 已签发" @close="created = null">
       <div class="alert alert-info">请立即复制并妥善保存完整密钥，关闭后将不再显示。</div>
       <dl class="kv-list">
         <dt>名称</dt>
-        <dd>{{ created?.keyName }}</dd>
+        <dd>{{ created.keyName }}</dd>
         <dt>前缀</dt>
-        <dd class="mono">{{ created?.keyPrefix }}…</dd>
+        <dd class="mono">{{ created.keyPrefix }}…</dd>
       </dl>
-      <div class="secret-box">{{ created?.apiKey }}</div>
+      <div class="secret-box">{{ created.apiKey }}</div>
+      <div class="copy-row">
+        <button class="btn btn-sm" type="button" @click="copyKey">{{ copied ? '已复制密钥' : '复制密钥' }}</button>
+      </div>
+
+      <div class="field">
+        <label>Base URL</label>
+        <div class="copy-row">
+          <input class="input mono" type="text" readonly :value="baseUrl" />
+          <button class="btn btn-sm" type="button" @click="copyBaseUrl">{{ baseCopied ? '已复制' : '复制' }}</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>最小 curl 示例（占位符）</label>
+        <pre class="code-box">{{ curlExample }}</pre>
+        <span class="hint">
+          示例不含明文 Key：请将 <code>{{ KEY_PLACEHOLDER }}</code> 替换为上方刚签发的 Key，将 <code>{{ MODEL_PLACEHOLDER }}</code> 替换为模型 ID。
+          <template v-if="availableModels.length">
+            当前可用：<span v-for="m in availableModels.slice(0, 4)" :key="m.id" class="tag">{{ m.id }}</span>
+          </template>
+        </span>
+        <div class="copy-row" style="justify-content: flex-start">
+          <button class="btn btn-sm" type="button" @click="copyCurl">{{ curlCopied ? '已复制' : '复制示例' }}</button>
+        </div>
+      </div>
       <template #footer>
-        <button class="btn" type="button" @click="copyKey">{{ copied ? '已复制' : '复制密钥' }}</button>
         <button class="btn btn-primary" type="button" @click="created = null">完成</button>
       </template>
     </Modal>
@@ -174,12 +302,31 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import AppShell from '../components/AppShell.vue'
 import Modal from '../components/Modal.vue'
 import { keysApi } from '../api'
 import { auth, isAdmin, fetchMe } from '../stores/auth'
-import { fmtMicros, fmtTime, isoToLocalInput, localInputToIso, parseModels } from '../utils/format'
+import {
+  fmtMicros,
+  fmtTime,
+  hasChineseComma,
+  isoToLocalInput,
+  localInputToIso,
+  parseModels,
+  parseModelList,
+} from '../utils/format'
+import {
+  KEY_PLACEHOLDER,
+  MODEL_PLACEHOLDER,
+  availableGatewayModels,
+  buildCurlExample,
+  gatewayBasePath,
+  gatewayBaseUrl,
+  gatewayModels,
+  modelStatusLabel,
+} from '../utils/gateway'
+import { copyText } from '../utils/clipboard'
 
 const DEFAULT_RPM = 60
 
@@ -194,9 +341,103 @@ const showForm = ref(false)
 const saving = ref(false)
 const formError = ref('')
 const form = reactive({ keyName: '', allowedModels: '', rpmLimit: '', quotaLimitMicros: '', expiresAt: '' })
+// 打开编辑时的原始值，用于保留未修改字段（尤其是已过期 Key 的过期时间与已有模型授权）
+const original = reactive({ allowedModels: '', expiresAt: '', expiresLocal: '', quotaLimitMicros: null, rpmLimit: DEFAULT_RPM, keyName: '' })
 
 const created = ref(null)
 const copied = ref(false)
+const baseCopied = ref(false)
+const curlCopied = ref(false)
+const nowTick = ref(Date.now())
+
+const baseUrl = computed(() => gatewayBaseUrl(auth.user))
+const basePath = computed(() => gatewayBasePath(auth.user))
+const curlExample = computed(() => buildCurlExample(baseUrl.value))
+const catalogModels = computed(() => gatewayModels(auth.user))
+const availableModels = computed(() => availableGatewayModels(auth.user))
+const availableIds = computed(() => new Set(availableModels.value.map((m) => m.id)))
+const unavailableCatalogModels = computed(() =>
+  catalogModels.value.filter((m) => m.status !== 'AVAILABLE'),
+)
+
+// 当前登录用户的额度上限；管理员编辑他人 Key 时不使用该值约束
+const ownQuotaLimit = computed(() => {
+  if (!auth.user) return null
+  if (editing.value && editing.value.userId !== auth.user.id) return null
+  const n = Number(auth.user.quotaLimitMicros)
+  return Number.isFinite(n) ? n : null
+})
+
+const quotaPlaceholder = computed(() =>
+  ownQuotaLimit.value != null ? `当前账号总额度 ${ownQuotaLimit.value}` : '按所属账号总额度',
+)
+
+const quotaFormatInvalid = computed(() => {
+  const text = String(form.quotaLimitMicros ?? '').trim()
+  if (text === '') return true
+  return !/^\d+$/.test(text)
+})
+
+const selectedModels = computed(() => parseModelList(form.allowedModels))
+
+const preservedLegacyModels = computed(() => {
+  if (!editing.value) return []
+  return parseModelList(original.allowedModels).filter((m) => !availableIds.value.has(m))
+})
+
+const expiryTouched = computed(() => {
+  if (!editing.value) return true
+  return form.expiresAt !== original.expiresLocal
+})
+
+const expiryIsPast = computed(() => {
+  if (!form.expiresAt) return false
+  const d = new Date(form.expiresAt)
+  if (Number.isNaN(d.getTime())) return false
+  return d.getTime() <= nowTick.value
+})
+
+// 已过期 Key 未修改过期时间时只提示不阻止；新建或主动改为过去时间时阻止提交
+const expiryPastWarning = computed(() => expiryIsPast.value)
+const expiryBlocksSubmit = computed(() => expiryIsPast.value && expiryTouched.value)
+
+function effectiveStatusOf(k) {
+  const s = String(k?.effectiveStatus || '').toUpperCase()
+  if (s === 'ACTIVE' || s === 'REVOKED' || s === 'EXPIRED') return s
+  if (String(k?.status || '').toUpperCase() === 'REVOKED') return 'REVOKED'
+  if (k?.expiresAt && new Date(k.expiresAt).getTime() <= Date.now()) return 'EXPIRED'
+  return 'ACTIVE'
+}
+
+function keyStatusLabel(status) {
+  if (status === 'ACTIVE') return '启用'
+  if (status === 'EXPIRED') return '已过期'
+  if (status === 'REVOKED') return '已撤销'
+  return status || '未知'
+}
+
+function keyStatusClass(status) {
+  if (status === 'ACTIVE') return 'badge-success'
+  if (status === 'EXPIRED') return 'badge-warn'
+  if (status === 'REVOKED') return 'badge-danger'
+  return 'badge-neutral'
+}
+
+// 按 Key 的授权范围与当前可用目录求交集
+function keyModelView(k) {
+  const allowed = parseModels(k.allowedModels)
+  const available = availableIds.value
+  if (!allowed.length) {
+    return {
+      all: true,
+      models: availableModels.value.map((m) => m.id),
+      unavailableCount: 0,
+    }
+  }
+  const effective = allowed.filter((m) => available.has(m))
+  const unavailableCount = allowed.length - effective.length
+  return { all: false, models: effective, unavailableCount }
+}
 
 async function load() {
   loading.value = true
@@ -213,7 +454,7 @@ async function load() {
   }
 }
 
-// 刷新密钥列表与个人额度（单独拉取 /api/auth/me 以获取最新个人剩余额度）
+// 刷新密钥列表与个人额度（单独拉取 /api/auth/me 以获取最新个人剩余额度与模型目录）
 function reload() {
   load()
   fetchMe()
@@ -231,22 +472,36 @@ function resetForm() {
   form.quotaLimitMicros = ''
   form.expiresAt = ''
   formError.value = ''
+  original.allowedModels = ''
+  original.expiresAt = ''
+  original.expiresLocal = ''
+  original.quotaLimitMicros = null
+  original.rpmLimit = DEFAULT_RPM
+  original.keyName = ''
 }
 
 function openCreate() {
   resetForm()
+  nowTick.value = Date.now()
   editing.value = null
   showForm.value = true
 }
 
 function openEdit(k) {
   resetForm()
+  nowTick.value = Date.now()
   editing.value = k
   form.keyName = k.keyName || ''
   form.allowedModels = k.allowedModels || ''
   form.rpmLimit = k.rpmLimit ?? ''
   form.quotaLimitMicros = k.quotaLimitMicros ?? ''
   form.expiresAt = isoToLocalInput(k.expiresAt)
+  original.allowedModels = k.allowedModels || ''
+  original.expiresAt = k.expiresAt || ''
+  original.expiresLocal = form.expiresAt
+  original.quotaLimitMicros = k.quotaLimitMicros ?? null
+  original.rpmLimit = k.rpmLimit ?? DEFAULT_RPM
+  original.keyName = k.keyName || ''
   showForm.value = true
 }
 
@@ -256,14 +511,37 @@ function closeForm() {
   editing.value = null
 }
 
+function toggleModel(id) {
+  const list = parseModelList(form.allowedModels)
+  const index = list.indexOf(id)
+  if (index >= 0) list.splice(index, 1)
+  else list.push(id)
+  form.allowedModels = list.join(',')
+}
+
+function clearModels() {
+  form.allowedModels = ''
+}
+
 async function save() {
   formError.value = ''
-  if (!form.keyName) {
+  nowTick.value = Date.now()
+  const trimmedName = String(form.keyName ?? '').trim()
+  form.keyName = trimmedName
+  if (!trimmedName) {
     formError.value = '请输入名称'
+    return
+  }
+  if (form.keyName.length > 80) {
+    formError.value = '名称长度需为 1–80 个字符'
     return
   }
   if (form.expiresAt && Number.isNaN(new Date(form.expiresAt).getTime())) {
     formError.value = '过期时间格式不正确'
+    return
+  }
+  if (expiryBlocksSubmit.value) {
+    formError.value = '过期时间不能早于当前时间；请选择未来时间或留空表示永不过期'
     return
   }
   const rpmText = String(form.rpmLimit ?? '').trim()
@@ -276,12 +554,23 @@ async function save() {
   }
   const quotaText = String(form.quotaLimitMicros ?? '').trim()
   if (quotaText !== '') {
+    if (!/^\d+$/.test(quotaText)) {
+      formError.value = '额度上限需为不小于 0 的整数（micros），或留空按当前账号总额度设置'
+      return
+    }
     const quota = Number(quotaText)
-    if (!Number.isInteger(quota) || quota < 0) {
-      formError.value = '配额上限需为不小于 0 的整数（micros），或留空使用默认额度'
+    if (!Number.isSafeInteger(quota) || quota < 0) {
+      formError.value = '额度上限需为不小于 0 的整数（micros），或留空按当前账号总额度设置'
+      return
+    }
+    if (ownQuotaLimit.value != null && quota > ownQuotaLimit.value) {
+      formError.value = `额度上限不能超过当前账号总额度 ${fmtMicros(ownQuotaLimit.value)}`
       return
     }
   }
+
+  const normalizedModels = parseModelList(form.allowedModels).join(',')
+  form.allowedModels = normalizedModels
 
   saving.value = true
   try {
@@ -289,7 +578,9 @@ async function save() {
       const orig = editing.value
       const patch = {}
       if (form.keyName !== (orig.keyName || '')) patch.keyName = form.keyName
-      if (form.allowedModels !== (orig.allowedModels || '')) patch.allowedModels = form.allowedModels
+      if (normalizedModels !== parseModelList(original.allowedModels).join(',')) {
+        patch.allowedModels = normalizedModels
+      }
       if (rpmText === '') {
         // 留空视为还原默认 60 RPM；不能发送非法 null
         if (orig.rpmLimit !== DEFAULT_RPM) patch.rpmLimit = DEFAULT_RPM
@@ -297,23 +588,21 @@ async function save() {
         patch.rpmLimit = Number(rpmText)
       }
       if (quotaText === '') {
-        if (orig.quotaLimitMicros != null) {
-          // 配额上限留空表示不单独限制（回退为按用户总额度），发送 null
-          patch.quotaLimitMicros = null
-        }
-      } else if (String(Number(quotaText)) !== String(orig.quotaLimitMicros ?? '')) {
+        // 留空：按当前账号总额度设定固定上限（后端将 null 解析为所属用户总额度）
+        if (orig.quotaLimitMicros != null) patch.quotaLimitMicros = null
+      } else if (Number(quotaText) !== Number(orig.quotaLimitMicros)) {
         patch.quotaLimitMicros = Number(quotaText)
       }
-      const nextExpires = localInputToIso(form.expiresAt)
-      const prevExpires = orig.expiresAt ? new Date(orig.expiresAt).toISOString() : ''
-      if (nextExpires !== prevExpires) {
-        patch.expiresAt = nextExpires || null
+      if (expiryTouched.value) {
+        const nextExpires = localInputToIso(form.expiresAt)
+        if (nextExpires) patch.expiresAt = nextExpires
+        else if (original.expiresAt) patch.expiresAt = null
       }
       if (Object.keys(patch).length) await keysApi.update(orig.id, patch)
     } else {
       const payload = {
         keyName: form.keyName,
-        allowedModels: form.allowedModels,
+        allowedModels: normalizedModels,
         quotaLimitMicros: quotaText === '' ? null : Number(quotaText),
         expiresAt: form.expiresAt ? localInputToIso(form.expiresAt) : null,
       }
@@ -321,7 +610,13 @@ async function save() {
       if (rpmText !== '') payload.rpmLimit = Number(rpmText)
       const res = await keysApi.create(payload)
       copied.value = false
-      created.value = { ...res, keyName: form.keyName }
+      baseCopied.value = false
+      curlCopied.value = false
+      created.value = {
+        ...res,
+        keyName: form.keyName,
+        allowedModels: normalizedModels,
+      }
     }
     showForm.value = false
     editing.value = null
@@ -350,12 +645,15 @@ async function revoke(k) {
 
 async function copyKey() {
   if (!created.value?.apiKey) return
-  try {
-    await navigator.clipboard.writeText(created.value.apiKey)
-    copied.value = true
-  } catch {
-    copied.value = false
-  }
+  copied.value = await copyText(created.value.apiKey)
+}
+
+async function copyBaseUrl() {
+  baseCopied.value = await copyText(baseUrl.value)
+}
+
+async function copyCurl() {
+  curlCopied.value = await copyText(curlExample.value)
 }
 
 onMounted(reload)

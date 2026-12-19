@@ -150,6 +150,9 @@
           <h2 class="card-title">渠道健康状态</h2>
           <button class="btn btn-sm" type="button" :disabled="loading" @click="loadHealth">刷新</button>
         </div>
+        <div class="small muted" style="padding: 10px 18px 0">
+          健康状态区分：未启用（渠道已禁用）· 正常（CLOSED）· 熔断（OPEN，暂停路由）· 半开（HALF_OPEN，放行探测请求）。
+        </div>
         <div class="table-wrap">
           <table class="table">
             <thead>
@@ -171,7 +174,7 @@
                 <td class="muted">#{{ h.id }}</td>
                 <td>{{ h.name || '—' }}</td>
                 <td>
-                  <span class="badge" :class="healthClass(h.state)">{{ healthLabel(h.state) }}</span>
+                  <span class="badge" :class="healthClass(h)">{{ healthLabel(h) }}</span>
                 </td>
                 <td class="num">{{ h.failures ?? 0 }}</td>
               </tr>
@@ -285,7 +288,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import AppShell from '../components/AppShell.vue'
 import Modal from '../components/Modal.vue'
 import { adminApi } from '../api'
-import { auth } from '../stores/auth'
+import { auth, fetchMe } from '../stores/auth'
 import { fmtMicros, parseModels } from '../utils/format'
 
 const tab = ref('channels')
@@ -330,19 +333,35 @@ function toggleClearApiKey(checked) {
 const quotaUser = ref(null)
 const quotaForm = reactive({ quotaLimitMicros: '' })
 
-function healthLabel(state) {
-  const s = String(state || '').toUpperCase()
-  if (s === 'HEALTHY' || s === 'UP' || s === 'OK') return '健康'
-  if (s === 'UNHEALTHY' || s === 'DOWN' || s === 'FAILED') return '异常'
-  if (s === 'DEGRADED' || s === 'WARNING') return '降级'
-  return state || '未知'
+// 健康状态：enabled=false 表示渠道被禁用；否则按熔断器 state（CLOSED|OPEN|HALF_OPEN）区分正常/熔断/半开
+function healthKind(h) {
+  if (!h) return 'UNKNOWN'
+  const state = String(h.state || '').toUpperCase()
+  if (h.enabled === false) return 'DISABLED'
+  if (state === 'CLOSED') return 'CLOSED'
+  if (state === 'OPEN') return 'OPEN'
+  if (state === 'HALF_OPEN') return 'HALF_OPEN'
+  if (state === 'HEALTHY' || state === 'UP' || state === 'OK') return 'CLOSED'
+  if (state === 'UNHEALTHY' || state === 'DOWN' || state === 'FAILED') return 'OPEN'
+  if (state === 'DEGRADED' || state === 'WARNING') return 'HALF_OPEN'
+  return 'UNKNOWN'
 }
 
-function healthClass(state) {
-  const s = String(state || '').toUpperCase()
-  if (s === 'HEALTHY' || s === 'UP' || s === 'OK') return 'badge-success'
-  if (s === 'UNHEALTHY' || s === 'DOWN' || s === 'FAILED') return 'badge-danger'
-  if (s === 'DEGRADED' || s === 'WARNING') return 'badge-warn'
+function healthLabel(h) {
+  const kind = healthKind(h)
+  if (kind === 'DISABLED') return '禁用'
+  if (kind === 'CLOSED') return '正常'
+  if (kind === 'OPEN') return '熔断'
+  if (kind === 'HALF_OPEN') return '半开'
+  return h?.state || '未知'
+}
+
+function healthClass(h) {
+  const kind = healthKind(h)
+  if (kind === 'DISABLED') return 'badge-neutral'
+  if (kind === 'CLOSED') return 'badge-success'
+  if (kind === 'OPEN') return 'badge-danger'
+  if (kind === 'HALF_OPEN') return 'badge-warn'
   return 'badge-neutral'
 }
 
@@ -521,11 +540,14 @@ async function saveQuota() {
     formError.value = '请输入有效的配额上限'
     return
   }
+  const savedUserId = quotaUser.value.id
   saving.value = true
   try {
     await adminApi.setUserQuota(quotaUser.value.id, Math.round(n))
     quotaUser.value = null
     await loadUsers()
+    // 管理员给自己改额度后，刷新当前登录用户信息（导航/Key 页的额度显示）
+    if (auth.user && auth.user.id === savedUserId) await fetchMe()
   } catch (e) {
     formError.value = e.message || '保存失败'
   } finally {

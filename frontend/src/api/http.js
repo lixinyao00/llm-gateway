@@ -1,3 +1,5 @@
+import { buildApiError } from '../utils/errors'
+
 const TOKEN_KEY = 'llm_gateway_token'
 
 export function getToken() {
@@ -36,8 +38,10 @@ export async function request(method, path, { params, body } = {}) {
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     })
-  } catch (e) {
-    throw new Error('网络错误，无法连接服务')
+  } catch {
+    const err = new Error('网络错误，无法连接服务')
+    err.status = 0
+    throw err
   }
 
   const text = await res.text()
@@ -52,10 +56,7 @@ export async function request(method, path, { params, body } = {}) {
 
   if (!res.ok) {
     if (res.status === 401 && token && token === getToken()) onUnauthorized?.()
-    const msg = (data && data.message) || `请求失败（${res.status}）`
-    const err = new Error(msg)
-    err.status = res.status
-    throw err
+    throw buildApiError(res, data, text)
   }
   return data
 }

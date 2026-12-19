@@ -77,3 +77,44 @@ export function parseModels(text) {
     .map((s) => s.trim())
     .filter(Boolean)
 }
+
+// 模型列表规范化：兼容中文逗号/顿号、换行与空白，去重保序
+export function parseModelList(text) {
+  const seen = new Set()
+  const result = []
+  for (const raw of String(text || '').split(/[,，、\n\r]+/)) {
+    const s = raw.trim()
+    if (!s || seen.has(s)) continue
+    seen.add(s)
+    result.push(s)
+  }
+  return result
+}
+
+export function hasChineseComma(text) {
+  return /[，、]/.test(String(text || ''))
+}
+
+export function formatMicrosPlain(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n)) return ''
+  const micros = Math.round(n)
+  const sign = micros < 0 ? '-' : ''
+  const abs = Math.abs(micros)
+  const yuan = Math.floor(abs / 1_000_000)
+  const frac = String(abs % 1_000_000).padStart(6, '0')
+  return `${sign}${yuan}.${frac}`
+}
+
+export function utf8ByteLength(text) {
+  if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(String(text || '')).length
+  return unescape(encodeURIComponent(String(text || ''))).length
+}
+
+// 日志中的 Token：缺失显示 —，真实 0 保留为 0
+export function fmtTokens(v) {
+  if (v === null || v === undefined || v === '') return '—'
+  const n = Number(v)
+  if (Number.isNaN(n)) return String(v)
+  return n.toLocaleString('zh-CN')
+}
