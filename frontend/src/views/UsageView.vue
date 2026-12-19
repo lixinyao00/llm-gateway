@@ -165,25 +165,33 @@ function snapshotFilters() {
   applied.userId = filters.userId
 }
 
-async function loadAll() {
+async function loadAll(requestedPage = page.page) {
   const seq = ++requestSeq
   const params = filterParams()
   error.value = ''
   loading.value = true
   try {
-    const [summary, res] = await Promise.all([
+    const [summary, logs] = await Promise.allSettled([
       statsApi.overview(params),
-      statsApi.logs({ ...params, page: page.page, size: page.size }),
+      statsApi.logs({ ...params, page: requestedPage, size: page.size }),
     ])
     if (seq !== requestSeq) return
-    overview.value = summary
-    items.value = res?.items || []
-    total.value = res?.total || 0
-    if (res?.page) page.page = res.page
-    if (res?.size) page.size = res.size
-  } catch (e) {
-    if (seq !== requestSeq) return
-    error.value = e.message || '加载用量统计失败'
+    overview.value = summary.status === 'fulfilled' ? summary.value : null
+    if (logs.status === 'fulfilled') {
+      const res = logs.value
+      items.value = res?.items || []
+      total.value = res?.total || 0
+      page.page = res?.page ?? requestedPage
+      if (res?.size) page.size = res.size
+    } else {
+      items.value = []
+      total.value = 0
+      page.page = 1
+      error.value = logs.reason?.message || '加载日志失败'
+    }
+    if (summary.status === 'rejected' && !error.value) {
+      error.value = summary.reason?.message || '加载概览失败'
+    }
   } finally {
     if (seq === requestSeq) loading.value = false
   }
@@ -191,13 +199,11 @@ async function loadAll() {
 
 function search() {
   snapshotFilters()
-  page.page = 1
-  loadAll()
+  loadAll(1)
 }
 
 function changeSize() {
-  page.page = 1
-  loadAll()
+  loadAll(1)
 }
 
 function resetFilters() {
@@ -205,14 +211,12 @@ function resetFilters() {
   filters.model = ''
   filters.userId = ''
   snapshotFilters()
-  page.page = 1
-  loadAll()
+  loadAll(1)
 }
 
 function go(p) {
   if (p < 1 || p > totalPages.value) return
-  page.page = p
-  loadAll()
+  loadAll(p)
 }
 
 function refreshAll() {

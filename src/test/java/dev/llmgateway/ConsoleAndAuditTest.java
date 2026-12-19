@@ -211,6 +211,13 @@ class ConsoleAndAuditTest {
     }
 
     @Test
+    void consoleEntryMustRevalidateAfterAnUpgrade() throws Exception {
+        mvc.perform(get("/login")).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-cache"))
+                .andExpect(forwardedUrl("/index.html"));
+    }
+
+    @Test
     void manualAckAndIdempotentAuditWithTransactionRollback() throws Exception {
         var owner = newUser();
         var outsider = newUser();

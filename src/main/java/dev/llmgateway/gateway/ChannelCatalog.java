@@ -13,18 +13,20 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 @Service
 public class ChannelCatalog {
     private final UpstreamChannelMapper channels;
     private final ChannelSecrets secrets;
+    private final AtomicLong cacheRevision = new AtomicLong();
     private List<UpstreamChannel> enabled = List.of();
+    private long loadedRevision = -1;
     private long refreshedAt;
 
     public ChannelCatalog(UpstreamChannelMapper channels, ChannelSecrets secrets) {
         this.channels = channels;
         this.secrets = secrets;
-        refreshedAt = System.nanoTime() - 3_000_000_000L;
     }
 
     public List<UpstreamChannel> all() {
@@ -32,9 +34,11 @@ public class ChannelCatalog {
     }
 
     public synchronized List<UpstreamChannel> enabled() {
+        long revision = cacheRevision.get();
         long now = System.nanoTime();
-        if (now - refreshedAt >= 2_000_000_000L) {
+        if (loadedRevision != revision || now - refreshedAt >= 2_000_000_000L) {
             enabled = List.copyOf(channels.selectList(new QueryWrapper<UpstreamChannel>().eq("status", "ENABLED")));
+            loadedRevision = revision;
             refreshedAt = now;
         }
         return enabled;
@@ -116,8 +120,9 @@ public class ChannelCatalog {
         return channels.selectById(id);
     }
 
-    private synchronized void invalidate() {
-        refreshedAt = System.nanoTime() - 2_000_000_000L;
+    private void invalidate() {
+        // The commit callback can still hold a JDBC connection while a refresh waits for one.
+        cacheRevision.incrementAndGet();
     }
 
     private static String validateStatus(String status) {

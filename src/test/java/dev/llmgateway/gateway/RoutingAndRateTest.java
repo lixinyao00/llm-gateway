@@ -1,6 +1,7 @@
 package dev.llmgateway.gateway;
 
 import dev.llmgateway.config.AppProperties;
+import dev.llmgateway.mapper.UpstreamChannelMapper;
 import dev.llmgateway.model.UpstreamChannel;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataAccessResourceFailureException;
@@ -10,6 +11,9 @@ import org.springframework.data.redis.core.script.RedisScript;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -55,6 +59,36 @@ class RoutingAndRateTest {
         var retry = router.next(remaining);
         assertThat(retry.channel().id).isEqualTo(backup.id);
         assertThat(router.next(remaining)).isNull();
+    }
+
+    @Test
+    void invalidationDoesNotWaitForBlockedRefreshAndForcesAnotherRead() throws Exception {
+        var mapper = mock(UpstreamChannelMapper.class);
+        var current = channel(1, 1);
+        var replacement = channel(2, 1);
+        var reading = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(mapper.selectList(any())).thenAnswer(invocation -> {
+            reading.countDown();
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            return List.of(current);
+        }).thenReturn(List.of(replacement));
+        when(mapper.update(isNull(), any())).thenReturn(1);
+        when(mapper.selectById(1L)).thenReturn(current);
+
+        var catalog = new ChannelCatalog(mapper, mock(ChannelSecrets.class));
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var refresh = pool.submit(catalog::enabled);
+            assertThat(reading.await(3, TimeUnit.SECONDS)).isTrue();
+            pool.submit(() -> catalog.changeStatus(1, "DISABLED")).get(3, TimeUnit.SECONDS);
+            release.countDown();
+            assertThat(refresh.get(3, TimeUnit.SECONDS)).containsExactly(current);
+            assertThat(catalog.enabled()).containsExactly(replacement);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
     }
 
     @Test
