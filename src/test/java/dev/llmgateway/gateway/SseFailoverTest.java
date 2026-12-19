@@ -306,6 +306,50 @@ class SseFailoverTest {
                 """))).isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.status).isEqualTo(400));
     }
 
+    @Test
+    void invalidAnthropicToolResponseFailsOverAndSettlesOnlyTheBackup() throws Exception {
+        var json = new ObjectMapper();
+        var primary = channel(1, "primary");
+        var backup = channel(2, "backup");
+        var router = mock(ChannelRouter.class);
+        var primaryBreaker = new CircuitBreaker(1, Duration.ofSeconds(30), System::nanoTime);
+        var backupBreaker = new CircuitBreaker(1, Duration.ofSeconds(30), System::nanoTime);
+        when(router.candidates("mock")).thenReturn(List.of(primary, backup));
+        when(router.canRoute(any())).thenReturn(true);
+        when(router.next(any())).thenReturn(new ChannelRouter.Attempt(primary, primaryBreaker, primaryBreaker.acquire()),
+                new ChannelRouter.Attempt(backup, backupBreaker, backupBreaker.acquire()));
+        var http = new OkHttpClient.Builder().addInterceptor(chain -> {
+            String body = "primary".equals(chain.request().url().host()) ? """
+                    {"choices":[{"message":{"tool_calls":[{"id":"t","function":{"name":"Read","arguments":"{"}}]},
+                     "finish_reason":"tool_calls"}],"usage":{"prompt_tokens":90,"completion_tokens":9}}
+                    """ : """
+                    {"choices":[{"message":{"content":"backup"},"finish_reason":"stop"}],
+                     "usage":{"prompt_tokens":2,"completion_tokens":3}}
+                    """;
+            return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .body(ResponseBody.create(body, MediaType.get("application/json"))).build();
+        }).build();
+        var limiter = mock(SlidingWindowLimiter.class);
+        when(limiter.allow(2, 60, "test")).thenReturn(true);
+        var audit = mock(AuditRelay.class);
+        when(audit.settle(any())).thenAnswer(call -> call.<AuditEvent>getArgument(0).costMicros());
+        var proxy = new ChatProxy(router, mock(ChannelSecrets.class), limiter, mock(QuotaService.class),
+                defaultPricing(), audit, http, json, immediateExecutor(), mock(ThreadPoolTaskScheduler.class));
+        var input = (ObjectNode) json.readTree("""
+                {"model":"mock","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}
+                """);
+        var key = new KeyIdentity(2, 1, "mock", 60, 100, 0, 1, 100, 0, 1, null);
+
+        var result = (ResponseEntity<?>) proxy.forwardAnthropic(key, AnthropicRequest.from(input), "test").getResult();
+        assertThat(result.getStatusCode().value()).isEqualTo(200);
+        assertThat(json.readTree((String) result.getBody()).at("/content/0/text").asText()).isEqualTo("backup");
+        assertThat(primaryBreaker.snapshot().state()).isEqualTo(CircuitBreaker.State.OPEN);
+        var captured = ArgumentCaptor.forClass(AuditEvent.class);
+        verify(audit).settle(captured.capture());
+        assertThat(captured.getValue().channelId()).isEqualTo(2L);
+        assertThat(captured.getValue().costMicros()).isEqualTo(5L);
+    }
+
     private static ModelPricingService defaultPricing() {
         var pricing = mock(ModelPricingService.class);
         when(pricing.rateFor(anyString())).thenReturn(ModelPricingService.DEFAULT_RATE);

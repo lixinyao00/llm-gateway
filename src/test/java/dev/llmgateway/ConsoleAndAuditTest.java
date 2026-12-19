@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rabbitmq.client.Channel;
+import com.sun.net.httpserver.HttpServer;
 import dev.llmgateway.auth.KeyAuthenticator;
 import dev.llmgateway.billing.AuditConsumer;
 import dev.llmgateway.billing.AuditEvent;
@@ -34,11 +35,14 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
 
 import java.time.Duration;
 import java.time.Instant;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -246,6 +250,98 @@ class ConsoleAndAuditTest {
         var available = call(bearer(get("/v1/models"), key.path("apiKey").asText()), 200).path("data");
         assertThat(available.size()).isEqualTo(1);
         assertThat(available.get(0).path("id").asText()).isEqualTo("catalog-active");
+    }
+
+    @Test
+    void anthropicDiscoveryAndTokenCountUseTheSameCredentialsAndModelGrants() throws Exception {
+        String admin = login("admin");
+        var user = newUser();
+        channel(admin, "anthropic-a,anthropic-b,anthropic-private", "ENABLED");
+        String raw = call(body(bearer(post("/api/keys"), user.token), Map.of(
+                "keyName", "claude code", "allowedModels", "anthropic-a,anthropic-b")), 201).path("apiKey").asText();
+        when(redis.execute(any(RedisScript.class), anyList(), eq("60"), anyString())).thenReturn(1L);
+
+        mvc.perform(get("/anthropic/v1/models").header("x-api-key", raw).param("limit", "1"))
+                .andExpect(status().isOk()).andExpect(header().exists("request-id"))
+                .andExpect(jsonPath("$.data[0].id").value("anthropic-a"))
+                .andExpect(jsonPath("$.has_more").value(true));
+        mvc.perform(bearer(get("/anthropic/v1/models").param("after_id", "anthropic-a"), raw))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].id").value("anthropic-b"))
+                .andExpect(jsonPath("$.has_more").value(false));
+
+        var messages = List.of(Map.of("role", "user", "content", "hello"));
+        var count = call(body(post("/anthropic/v1/messages/count_tokens").header("x-api-key", raw),
+                Map.of("model", "anthropic-a", "messages", messages)), 200);
+        assertThat(count.path("input_tokens").asInt()).isPositive();
+        mvc.perform(body(bearer(post("/anthropic/v1/messages/count_tokens"), raw),
+                        Map.of("model", "anthropic-private", "messages", messages)))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.error.type").value("permission_error"));
+        var unauthenticated = call(body(post("/anthropic/v1/messages"),
+                Map.of("model", "anthropic-a", "max_tokens", 16, "messages", messages)), 401);
+        assertThat(unauthenticated.path("type").asText()).isEqualTo("error");
+        assertThat(unauthenticated.path("error").path("type").asText()).isEqualTo("authentication_error");
+        assertThat(unauthenticated.path("request_id").asText()).isNotBlank();
+        mvc.perform(post("/anthropic/v1/messages/count_tokens").header("x-api-key", raw)
+                        .contentType("application/json").content(" ".repeat(1_048_576) + "{}"))
+                .andExpect(status().isPayloadTooLarge()).andExpect(jsonPath("$.error.type").value("request_too_large"));
+        assertThat(logs.totals(user.id, null, null).callCount).isZero();
+    }
+
+    @Test
+    void anthropicMessagesTranslateUpstreamAndSettleSharedUsage() throws Exception {
+        var upstream = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var forwarded = new AtomicReference<JsonNode>();
+        upstream.createContext("/v1/chat/completions", request -> {
+            try (request) {
+                forwarded.set(json.readTree(request.getRequestBody()));
+                byte[] reply = """
+                        {"choices":[{"message":{"content":"你好"},"finish_reason":"stop"}],
+                         "usage":{"prompt_tokens":10,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":4}}}
+                        """.getBytes(StandardCharsets.UTF_8);
+                request.getResponseHeaders().set("Content-Type", "application/json");
+                request.sendResponseHeaders(200, reply.length);
+                request.getResponseBody().write(reply);
+            }
+        });
+        upstream.start();
+        try {
+            String admin = login("admin");
+            String model = "deepseek-anthropic-test";
+            call(body(bearer(post("/api/admin/channels"), admin), Map.of("name", model, "provider", "DeepSeek",
+                    "baseUrl", "http://127.0.0.1:" + upstream.getAddress().getPort() + "/v1",
+                    "models", model, "weight", 1)), 201);
+            var user = newUser();
+            String raw = issue(user.token).path("apiKey").asText();
+            when(redis.execute(any(RedisScript.class), anyList(), eq("60"), anyString())).thenReturn(1L);
+            when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString(), anyString(), anyString(),
+                    anyString(), anyString(), anyString(), anyString(), anyString(), anyString())).thenReturn(1L);
+            var audit = new AtomicReference<AuditEvent>();
+            when(redis.execute(any(RedisScript.class), anyList(), anyString(), contains("costMicros"), anyString()))
+                    .thenAnswer(invocation -> {
+                        var event = json.readValue(invocation.<String>getArgument(3), AuditEvent.class);
+                        audit.set(event);
+                        return event.costMicros();
+                    });
+
+            var queued = mvc.perform(body(bearer(post("/anthropic/v1/messages"), raw), Map.of("model", model,
+                            "max_tokens", 128, "system", "brief", "messages", List.of(Map.of("role", "user", "content", "hello")))))
+                    .andExpect(request().asyncStarted()).andReturn();
+            mvc.perform(asyncDispatch(queued)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.type").value("message"))
+                    .andExpect(jsonPath("$.content[0].text").value("你好"))
+                    .andExpect(jsonPath("$.usage.input_tokens").value(6))
+                    .andExpect(jsonPath("$.usage.cache_read_input_tokens").value(4))
+                    .andExpect(jsonPath("$.usage.output_tokens").value(3));
+            assertThat(forwarded.get().at("/messages/0/role").asText()).isEqualTo("system");
+            assertThat(forwarded.get().at("/thinking/type").asText()).isEqualTo("disabled");
+            assertThat(audit.get().model()).isEqualTo(model);
+            assertThat(audit.get().promptTokens()).isEqualTo(10);
+            assertThat(audit.get().cachedTokens()).isEqualTo(4);
+            assertThat(audit.get().costMicros()).isEqualTo(13);
+        } finally {
+            upstream.stop(0);
+        }
     }
 
     @Test

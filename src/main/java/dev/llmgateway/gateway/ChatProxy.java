@@ -2,6 +2,7 @@ package dev.llmgateway.gateway;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.llmgateway.auth.KeyIdentity;
 import dev.llmgateway.billing.AuditEvent;
 import dev.llmgateway.billing.AuditRelay;
@@ -13,6 +14,7 @@ import dev.llmgateway.config.AppProperties;
 import dev.llmgateway.model.UpstreamChannel;
 import dev.llmgateway.model.ApiCallLog;
 import okhttp3.Call;
+import okhttp3.HttpUrl;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -74,27 +76,34 @@ public class ChatProxy {
     }
 
     public DeferredResult<Object> forward(KeyIdentity key, ChatRequest chat, String requestId) {
-        var allowed = ModelNames.parse(key.allowedModels());
-        if (!allowed.isEmpty() && !allowed.contains(chat.model())) {
-            throw new ApiException(403, "model_not_allowed", "API key does not allow this model");
-        }
-        var candidates = router.candidates(chat.model());
-        if (candidates.isEmpty()) {
-            throw new ApiException(404, "model_not_found", "Model not found");
-        }
+        return forward(key, chat, requestId, null);
+    }
+
+    DeferredResult<Object> forwardAnthropic(KeyIdentity key, ChatRequest chat, String requestId) {
+        return forward(key, chat, requestId, new AnthropicResponse(json, chat.model(), requestId));
+    }
+
+    long countTokens(KeyIdentity key, ChatRequest chat, String requestId) {
+        authorizeModel(key, chat.model());
+        admitRate(key, requestId);
+        // OpenAI-compatible channels do not share a tokenizer. Use a UTF-8 byte estimate for context planning.
+        return (chat.estimatedPromptTokens() + 2) / 3;
+    }
+
+    private DeferredResult<Object> forward(KeyIdentity key, ChatRequest chat, String requestId,
+                                           AnthropicResponse anthropic) {
+        var candidates = authorizeModel(key, chat.model());
         var available = candidates.stream().filter(router::canRoute).toList();
         if (available.isEmpty()) {
             throw new ApiException(503, "model_temporarily_unavailable", "All enabled channels for this model are temporarily unavailable");
         }
-        if (!limiter.allow(key.keyId(), key.rpmLimit(), requestId)) {
-            throw new ApiException(429, "rate_limit_exceeded", "API key RPM limit exceeded");
-        }
+        admitRate(key, requestId);
         boolean mock = available.stream().allMatch(channel -> "mock".equalsIgnoreCase(channel.provider));
         ModelPricingService.PriceRate rate = pricing.rateFor(chat.model());
         long reserved = mock
                 ? rate.costMicros(1L, 0L, 1L)
                 : rate.estimateReserveMicros(chat.estimatedPromptTokens(), chat.estimatedCompletionTokens());
-        Session session = new Session(key, chat, requestId, rate, reserved);
+        Session session = new Session(key, chat, requestId, rate, reserved, anthropic);
         try {
             quota.reserve(key, session.event(504, session.reserved, ApiCallLog.RECOVERED_RESERVATION));
         } catch (ApiException rejected) {
@@ -112,15 +121,33 @@ public class ChatProxy {
         return session.result;
     }
 
+    private List<UpstreamChannel> authorizeModel(KeyIdentity key, String model) {
+        var allowed = ModelNames.parse(key.allowedModels());
+        if (!allowed.isEmpty() && !allowed.contains(model)) {
+            throw new ApiException(403, "model_not_allowed", "API key does not allow this model");
+        }
+        var candidates = router.candidates(model);
+        if (candidates.isEmpty()) {
+            throw new ApiException(404, "model_not_found", "Model not found");
+        }
+        return candidates;
+    }
+
+    private void admitRate(KeyIdentity key, String requestId) {
+        if (!limiter.allow(key.keyId(), key.rpmLimit(), requestId)) {
+            throw new ApiException(429, "rate_limit_exceeded", "API key RPM limit exceeded");
+        }
+    }
+
     private final class Session {
         private final KeyIdentity key;
         private final ChatRequest chat;
         private final String id;
         private final ModelPricingService.PriceRate rate;
         private final long reserved;
+        private final AnthropicResponse anthropic;
         private final long started = System.nanoTime();
-        private final DeferredResult<Object> result =
-                new DeferredResult<>(REQUEST_TIMEOUT_MS, response(ApiException.unavailable("Gateway timed out")));
+        private final DeferredResult<Object> result;
         private final AtomicReference<Call> call = new AtomicReference<>();
         private volatile boolean cancelled;
         private volatile SseEmitter emitter;
@@ -130,14 +157,17 @@ public class ChatProxy {
         private long promptTokens = -1;
         private long cachedTokens;
         private long completionTokens;
+        private List<ObjectNode> streamEnd = List.of();
 
         private Session(KeyIdentity key, ChatRequest chat, String id,
-                        ModelPricingService.PriceRate rate, long reserved) {
+                        ModelPricingService.PriceRate rate, long reserved, AnthropicResponse anthropic) {
             this.key = key;
             this.chat = chat;
             this.id = id;
             this.rate = rate;
             this.reserved = reserved;
+            this.anthropic = anthropic;
+            result = new DeferredResult<>(REQUEST_TIMEOUT_MS, response(ApiException.unavailable("Gateway timed out")));
         }
 
         private void run(List<UpstreamChannel> remaining) {
@@ -162,9 +192,10 @@ public class ChatProxy {
                 var channel = attempt.channel();
                 channelId = channel.id;
                 try {
-                    var builder = new Request.Builder().url(channel.baseUrl + "/chat/completions")
+                    var endpoint = HttpUrl.get(channel.baseUrl + "/chat/completions");
+                    var builder = new Request.Builder().url(endpoint)
                             .header("Accept", chat.stream() ? "text/event-stream" : "application/json")
-                            .post(RequestBody.create(chat.payload(), JSON));
+                            .post(RequestBody.create(payload(channel, endpoint), JSON));
                     if (channel.apiKey != null) {
                         builder.header("Authorization", "Bearer " + secrets.decrypt(channel.apiKey));
                     }
@@ -223,13 +254,29 @@ public class ChatProxy {
             throw ApiException.unavailable("No healthy upstream channel responded");
         }
 
+        private String payload(UpstreamChannel channel, HttpUrl endpoint) throws IOException {
+            if (anthropic == null || !("deepseek".equalsIgnoreCase(channel.provider)
+                    || "api.deepseek.com".equals(endpoint.host()))) {
+                return chat.payload();
+            }
+            // DeepSeek otherwise requires reasoning_content to round-trip alongside tool calls.
+            var body = (ObjectNode) json.readTree(chat.payload());
+            body.putObject("thinking").put("type", "disabled");
+            return body.toString();
+        }
+
         private String completion(Response response) throws IOException {
             BufferedSource source = response.body().source();
             if (source.request(8_388_609)) {
                 throw new IOException("Upstream JSON is too large");
             }
             String body = source.readUtf8();
-            readCompletion(body);
+            JsonNode tree = parseCompletion(body);
+            var reported = reportedUsage(tree);
+            if (anthropic != null) {
+                body = anthropic.completion(tree.path("choices").path(0), reported == null ? usage() : reported).toString();
+            }
+            recordUsage(reported);
             consumed = true;
             return body;
         }
@@ -239,6 +286,7 @@ public class ChatProxy {
                 throw new IOException("Upstream did not return SSE");
             }
             BufferedSource source = response.body().source();
+            AnthropicResponse.Stream converted = anthropic == null ? null : anthropic.new Stream();
             SseEmitter.SseEventBuilder frame = SseEmitter.event();
             StringBuilder data = new StringBuilder();
             int frameSize = 0;
@@ -255,14 +303,27 @@ public class ChatProxy {
                             if (emitter == null) {
                                 throw new IOException("Upstream stream ended before a completion chunk");
                             }
+                            if (converted != null) {
+                                streamEnd = converted.end(usage());
+                            }
                             return null;
                         }
-                        readCompletion(payload);
-                        consumed = true;
-                        startStream();
-                        frame.data(payload, org.springframework.http.MediaType.TEXT_PLAIN);
+                        JsonNode tree = parseCompletion(payload);
+                        var reported = reportedUsage(tree);
+                        if (converted == null) {
+                            recordUsage(reported);
+                            consumed = true;
+                            startStream();
+                            frame.data(payload, org.springframework.http.MediaType.TEXT_PLAIN);
+                        } else {
+                            var events = converted.chunk(tree.path("choices").path(0), reported == null ? usage() : reported);
+                            recordUsage(reported);
+                            consumed = true;
+                            startStream();
+                            sendAnthropic(events);
+                        }
                     }
-                    if (emitter != null && frameSize > 1) {
+                    if (converted == null && emitter != null && frameSize > 1) {
                         send(frame);
                     }
                     data.setLength(0);
@@ -292,27 +353,32 @@ public class ChatProxy {
             throw new IOException("Client disconnected");
         }
 
-        private void readCompletion(String payload) throws IOException {
+        private JsonNode parseCompletion(String payload) throws IOException {
             JsonNode tree = json.readTree(payload);
             if (tree == null || !tree.isObject() || tree.hasNonNull("error")) {
                 throw new IOException("Invalid upstream completion");
             }
-            JsonNode usage = tree.path("usage");
-            JsonNode prompt = usage.path("prompt_tokens");
-            JsonNode completion = usage.path("completion_tokens");
-            boolean hasUsage = validTokens(prompt) && validTokens(completion);
             JsonNode choices = tree.path("choices");
             boolean content = choices.isArray() && !choices.isEmpty()
                     && choices.get(0).path(chat.stream() ? "delta" : "message").isObject();
-            boolean usageFrame = chat.stream() && emitter != null && choices.isArray() && choices.isEmpty() && hasUsage;
+            boolean usageFrame = chat.stream() && emitter != null && choices.isArray() && choices.isEmpty()
+                    && reportedUsage(tree) != null;
             if (!content && !usageFrame) {
                 throw new IOException("Invalid upstream completion choices");
             }
-            if (hasUsage) {
-                promptTokens = prompt.longValue();
-                completionTokens = completion.longValue();
-                cachedTokens = extractCachedTokens(usage, promptTokens);
+            return tree;
+        }
+
+        private void recordUsage(AnthropicResponse.Usage reported) {
+            if (reported != null) {
+                promptTokens = reported.prompt();
+                cachedTokens = reported.cached();
+                completionTokens = reported.output();
             }
+        }
+
+        private AnthropicResponse.Usage usage() {
+            return new AnthropicResponse.Usage(Math.max(0, promptTokens), cachedTokens, completionTokens);
         }
 
         private void startStream() throws IOException {
@@ -350,6 +416,13 @@ public class ChatProxy {
             } catch (IOException | IllegalStateException failure) {
                 cancel();
                 throw new IOException("Client disconnected", failure);
+            }
+        }
+
+        private void sendAnthropic(List<ObjectNode> events) throws IOException {
+            for (ObjectNode event : events) {
+                send(SseEmitter.event().name(event.path("type").asText())
+                        .data(event.toString(), org.springframework.http.MediaType.TEXT_PLAIN));
             }
         }
 
@@ -394,7 +467,12 @@ public class ChatProxy {
                         : response(error));
             } else if (!cancelled) {
                 try {
-                    if (error == null) {
+                    if (anthropic != null && error == null) {
+                        sendAnthropic(streamEnd);
+                    } else if (anthropic != null) {
+                        send(SseEmitter.event().name("error").data(json.writeValueAsString(ApiErrors.anthropic(error, id)),
+                                org.springframework.http.MediaType.TEXT_PLAIN));
+                    } else if (error == null) {
                         send(SseEmitter.event().data("[DONE]", org.springframework.http.MediaType.TEXT_PLAIN));
                     } else {
                         send(SseEmitter.event().data(json.writeValueAsString(ApiErrors.openAi(error)),
@@ -407,11 +485,27 @@ public class ChatProxy {
             }
         }
 
+        private ResponseEntity<?> response(ApiException error) {
+            var body = anthropic == null ? ApiErrors.openAi(error) : ApiErrors.anthropic(error, id);
+            return ResponseEntity.status(error.status).body(body);
+        }
+
         private AuditEvent event(int status, long cost, String error) {
             return new AuditEvent(id, key.userId(), key.keyId(), channelId, chat.model(),
                     Math.max(0, promptTokens), promptTokens >= 0 ? cachedTokens : 0L, completionTokens, cost,
                     Duration.ofNanos(System.nanoTime() - started).toMillis(), status, chat.stream(), error, Instant.now());
         }
+    }
+
+    private static AnthropicResponse.Usage reportedUsage(JsonNode tree) {
+        JsonNode usage = tree.path("usage");
+        JsonNode prompt = usage.path("prompt_tokens");
+        JsonNode completion = usage.path("completion_tokens");
+        if (!validTokens(prompt) || !validTokens(completion)) {
+            return null;
+        }
+        long promptTokens = prompt.longValue();
+        return new AnthropicResponse.Usage(promptTokens, extractCachedTokens(usage, promptTokens), completion.longValue());
     }
 
     private static long extractCachedTokens(JsonNode usage, long promptTokens) {
@@ -431,7 +525,4 @@ public class ChatProxy {
                 && tokens.longValue() >= 0 && tokens.longValue() <= AppProperties.MAX_QUOTA;
     }
 
-    private static ResponseEntity<?> response(ApiException error) {
-        return ResponseEntity.status(error.status).body(ApiErrors.openAi(error));
-    }
 }

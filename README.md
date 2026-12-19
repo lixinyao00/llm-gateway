@@ -70,6 +70,23 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
+### Claude Code
+
+在「API Key」页复制 Claude Code Base URL。`ANTHROPIC_BASE_URL` 填到 `/anthropic`，Claude Code 会自行加上 `/v1/messages`。主模型和后台模型都可以填同一个子 Key 允许的模型 ID。
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8080/anthropic
+export ANTHROPIC_AUTH_TOKEN=sk-gw-REPLACE_WITH_YOUR_KEY
+export ANTHROPIC_MODEL=REPLACE_WITH_YOUR_MODEL_ID
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="$ANTHROPIC_MODEL"
+export ENABLE_TOOL_SEARCH=false
+claude
+```
+
+接收 `Authorization: Bearer` 和 `x-api-key`，支持 Messages JSON、SSE、客户端工具调用和结果回传。`GET /anthropic/v1/models` 按子 Key 的模型范围返回目录。`POST /anthropic/v1/messages/count_tokens` 给出本地估算，无上游调用或扣费，计入子 Key 的 RPM。
+
+Anthropic 请求会转换为现有渠道的 OpenAI Chat Completions，复用模型权限、路由、限流、额度和审计。工具调用需要上游模型支持；Anthropic 托管工具、扩展思考和提示词缓存控制不做透传。标记为 DeepSeek 的渠道在此入口使用非思考模式，以便客户端工具结果可以继续下一轮。公网连接应使用 HTTPS。详见 [Claude Code 网关配置](https://code.claude.com/docs/en/llm-gateway-connect)。
+
 ## 实现与取舍
 
 - **鉴权。** 控制台 JWT 使用 HS256。账号状态在拦截器内核对。子 Key 仅存 SHA-256 与展示前缀，Redis 对未命中短暂缓存。子 Key 修改、吊销或关联账号状态变更时主动失效缓存，变更期间的查询直接读库。渠道凭据使用 AES-GCM 存储，更换 `APP_JWT_SECRET` 后需要重新录入上游 Key。已有密钥的渠道更换协议、主机或端口时，须提供新密钥或显式清除旧密钥（`clearApiKey: true`）。

@@ -14,6 +14,7 @@ export default defineConfig({
     proxy: {
       '/api': { target: 'http://localhost:8080', changeOrigin: true },
       '/v1': { target: 'http://localhost:8080', changeOrigin: true },
+      '/anthropic': { target: 'http://localhost:8080', changeOrigin: true },
     },
   },
   build: {

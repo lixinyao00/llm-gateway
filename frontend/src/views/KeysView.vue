@@ -43,12 +43,22 @@
         </div>
         <div class="card-body" style="display: flex; flex-direction: column; gap: 16px">
           <div class="field">
-            <label for="gateway-base-url">Base URL</label>
+            <label for="gateway-base-url">OpenAI Base URL</label>
             <div class="copy-row">
               <input id="gateway-base-url" class="input mono" type="text" readonly :value="baseUrl" />
               <button class="btn btn-sm" type="button" @click="copyBaseUrl">{{ baseCopied ? '已复制' : '复制 Base URL' }}</button>
             </div>
             <span class="hint">在 OpenAI 兼容客户端填写以上地址。用子 Key 调用 <code>GET {{ basePath }}/models</code> 可以查询它实际可用的模型。</span>
+          </div>
+          <div class="field">
+            <label for="claude-code-base-url">Claude Code Base URL</label>
+            <div class="copy-row">
+              <input id="claude-code-base-url" class="input mono" type="text" readonly :value="anthropicBaseUrl" />
+              <button class="btn btn-sm" type="button" @click="copyAnthropicBaseUrl">{{ anthropicCopied ? '已复制' : '复制 Claude Code URL' }}</button>
+            </div>
+            <span class="hint">
+              Claude Code 将 <code>ANTHROPIC_BASE_URL</code> 设为以上地址，<code>ANTHROPIC_AUTH_TOKEN</code> 填网关子 Key，<code>ANTHROPIC_MODEL</code> 填该 Key 允许的模型 ID。
+            </span>
           </div>
           <div class="section-divider"></div>
           <div>
@@ -378,9 +388,14 @@ const original = reactive({ allowedModels: '', expiresAt: '', expiresLocal: '', 
 const created = ref(null)
 const copied = ref(false)
 const baseCopied = ref(false)
+const anthropicCopied = ref(false)
 const nowTick = ref(Date.now())
 
 const baseUrl = computed(() => gatewayBaseUrl(auth.user))
+const anthropicBaseUrl = computed(() => {
+  const origin = typeof window !== 'undefined' ? window.location.origin : ''
+  return `${origin}/anthropic`
+})
 const basePath = computed(() => gatewayBasePath(auth.user))
 const catalogModels = computed(() => gatewayModels(auth.user))
 const availableModels = computed(() => availableGatewayModels(auth.user))
@@ -664,6 +679,7 @@ async function save() {
       const res = await keysApi.create(payload)
       copied.value = false
       baseCopied.value = false
+      anthropicCopied.value = false
       created.value = {
         ...res,
         keyName: form.keyName,
@@ -704,6 +720,10 @@ async function copyKey() {
 
 async function copyBaseUrl() {
   baseCopied.value = await copyText(baseUrl.value)
+}
+
+async function copyAnthropicBaseUrl() {
+  anthropicCopied.value = await copyText(anthropicBaseUrl.value)
 }
 
 let expiryTimer

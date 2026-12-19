@@ -10,6 +10,7 @@ public record ChatRequest(String model, boolean stream, String payload,
                           long estimatedPromptTokens, long estimatedCompletionTokens) {
     public static final int DEFAULT_MAX_OUTPUT_TOKENS = 1024;
     public static final int MAX_OUTPUT_TOKENS = 262_144;
+    static final int MAX_REQUEST_BYTES = 1_048_576;
     public static final int TOKEN_PRICE_MICROS = 1;
 
     static ChatRequest from(ObjectNode input) {
@@ -55,7 +56,7 @@ public record ChatRequest(String model, boolean stream, String payload,
         }
         String payload = input.toString();
         int bytes = payload.getBytes(StandardCharsets.UTF_8).length;
-        if (bytes > 1_048_576) {
+        if (bytes > MAX_REQUEST_BYTES) {
             throw new ApiException(413, "request_too_large", "Chat request exceeds 1 MiB");
         }
         long estimatedPromptTokens = bytes + 16L;
