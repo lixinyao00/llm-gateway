@@ -58,7 +58,8 @@ const EXACT = {
   'Choose either a replacement API key or clearApiKey': '不能同时填写新 API Key 并勾选清除原密钥',
   'Channel API key must contain visible ASCII without spaces': '渠道 API Key 只能包含可见 ASCII 字符且不能含空格',
   'Invalid channel status': '渠道状态无效',
-  'Channel key required after origin change': 'Base URL 的源已变更，请填写新的 API Key 或勾选清除原密钥',
+  'Changing the channel origin requires a new API key or explicit clearance':
+    'Base URL 的源已变更，请填写新的 API Key 或勾选清除原密钥',
   // 用量日志
   'page must be positive and size must be between 1 and 100': '页码需为正整数，每页条数需在 1–100 之间',
 }

@@ -286,8 +286,12 @@
         <pre class="code-box">{{ curlExample }}</pre>
         <span class="hint">
           示例不含明文 Key：请将 <code>{{ KEY_PLACEHOLDER }}</code> 替换为上方刚签发的 Key，将 <code>{{ MODEL_PLACEHOLDER }}</code> 替换为模型 ID。
-          <template v-if="availableModels.length">
-            当前可用：<span v-for="m in availableModels.slice(0, 4)" :key="m.id" class="tag">{{ m.id }}</span>
+          <template v-if="createdModelView?.models.length">
+            当前该 Key 可用：<span v-for="m in createdModelView.models.slice(0, 4)" :key="m" class="tag">{{ m }}</span>
+            <template v-if="createdModelView.models.length > 4"> 等 {{ createdModelView.models.length }} 个模型</template>
+          </template>
+          <template v-else>
+            当前该 Key 暂无可调用模型（所选模型暂不可用、未启用对应渠道或已过期）。
           </template>
         </span>
         <div class="copy-row" style="justify-content: flex-start">
@@ -359,6 +363,7 @@ const availableIds = computed(() => new Set(availableModels.value.map((m) => m.i
 const unavailableCatalogModels = computed(() =>
   catalogModels.value.filter((m) => m.status !== 'AVAILABLE'),
 )
+const createdModelView = computed(() => (created.value ? keyModelView(created.value) : null))
 
 // 当前登录用户的额度上限；管理员编辑他人 Key 时不使用该值约束
 const ownQuotaLimit = computed(() => {
@@ -563,7 +568,15 @@ async function save() {
       formError.value = '额度上限需为不小于 0 的整数（micros），或留空按当前账号总额度设置'
       return
     }
-    if (ownQuotaLimit.value != null && quota > ownQuotaLimit.value) {
+    const quotaUnchanged =
+      editing.value != null &&
+      editing.value.quotaLimitMicros != null &&
+      quota === Number(editing.value.quotaLimitMicros)
+    const remainsInactive =
+      editing.value != null &&
+      (effectiveStatusOf(editing.value) === 'REVOKED' ||
+        (effectiveStatusOf(editing.value) === 'EXPIRED' && !expiryTouched.value))
+    if (ownQuotaLimit.value != null && quota > ownQuotaLimit.value && !(quotaUnchanged && remainsInactive)) {
       formError.value = `额度上限不能超过当前账号总额度 ${fmtMicros(ownQuotaLimit.value)}`
       return
     }
@@ -616,6 +629,8 @@ async function save() {
         ...res,
         keyName: form.keyName,
         allowedModels: normalizedModels,
+        status: 'ACTIVE',
+        expiresAt: payload.expiresAt,
       }
     }
     showForm.value = false
