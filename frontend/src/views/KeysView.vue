@@ -5,6 +5,13 @@
         <div>
           <h1 class="page-title">API Key</h1>
           <p class="page-sub">创建与管理访问网关的密钥、模型范围与配额。</p>
+          <div v-if="auth.user" class="small" style="margin-top: 6px">
+            <span class="muted">个人剩余额度：</span>
+            <strong>{{ fmtMicros(auth.user.remainingMicros) }}</strong>
+            <span class="muted">
+              / 总额度 {{ fmtMicros(auth.user.quotaLimitMicros) }}（已用 {{ fmtMicros(auth.user.quotaUsedMicros) }}）
+            </span>
+          </div>
         </div>
         <button class="btn btn-primary" type="button" @click="openCreate">+ 新建 API Key</button>
       </div>
@@ -121,7 +128,8 @@
         <div class="row-2">
           <div class="field">
             <label for="key-rpm">RPM 限制</label>
-            <input id="key-rpm" v-model="form.rpmLimit" class="input" type="number" min="1" placeholder="按用户总额度" />
+            <input id="key-rpm" v-model="form.rpmLimit" class="input" type="number" min="1" step="1" placeholder="默认 60" />
+            <span class="hint">{{ editing ? '留空将还原为默认 60 RPM。' : '留空使用服务端默认 60 RPM。' }}</span>
           </div>
           <div class="field">
             <label for="key-quota">配额上限（micros）</label>
@@ -170,8 +178,10 @@ import { onMounted, reactive, ref } from 'vue'
 import AppShell from '../components/AppShell.vue'
 import Modal from '../components/Modal.vue'
 import { keysApi } from '../api'
-import { isAdmin } from '../stores/auth'
+import { auth, isAdmin, refreshMe } from '../stores/auth'
 import { fmtMicros, fmtTime, isoToLocalInput, localInputToIso, parseModels } from '../utils/format'
+
+const DEFAULT_RPM = 60
 
 const keys = ref([])
 const loading = ref(false)
@@ -203,8 +213,10 @@ async function load() {
   }
 }
 
+// 刷新密钥列表与个人额度（单独拉取 /api/auth/me 以获取最新个人剩余额度）
 function reload() {
   load()
+  refreshMe()
 }
 
 function clearFilter() {
@@ -254,6 +266,22 @@ async function save() {
     formError.value = '过期时间格式不正确'
     return
   }
+  const rpmText = String(form.rpmLimit ?? '').trim()
+  if (rpmText !== '') {
+    const rpm = Number(rpmText)
+    if (!Number.isInteger(rpm) || rpm < 1) {
+      formError.value = 'RPM 限制需为不小于 1 的整数，或留空使用默认 60'
+      return
+    }
+  }
+  const quotaText = String(form.quotaLimitMicros ?? '').trim()
+  if (quotaText !== '') {
+    const quota = Number(quotaText)
+    if (!Number.isInteger(quota) || quota < 0) {
+      formError.value = '配额上限需为不小于 0 的整数（micros），或留空使用默认额度'
+      return
+    }
+  }
 
   saving.value = true
   try {
@@ -262,11 +290,19 @@ async function save() {
       const patch = {}
       if (form.keyName !== (orig.keyName || '')) patch.keyName = form.keyName
       if (form.allowedModels !== (orig.allowedModels || '')) patch.allowedModels = form.allowedModels
-      if (String(form.rpmLimit) !== String(orig.rpmLimit ?? '')) {
-        patch.rpmLimit = form.rpmLimit === '' ? null : Number(form.rpmLimit)
+      if (rpmText === '') {
+        // 留空视为还原默认 60 RPM；不能发送非法 null
+        if (orig.rpmLimit !== DEFAULT_RPM) patch.rpmLimit = DEFAULT_RPM
+      } else if (Number(rpmText) !== orig.rpmLimit) {
+        patch.rpmLimit = Number(rpmText)
       }
-      if (String(form.quotaLimitMicros) !== String(orig.quotaLimitMicros ?? '')) {
-        patch.quotaLimitMicros = form.quotaLimitMicros === '' ? null : Number(form.quotaLimitMicros)
+      if (quotaText === '') {
+        if (orig.quotaLimitMicros != null) {
+          // 配额上限留空表示不单独限制（回退为按用户总额度），发送 null
+          patch.quotaLimitMicros = null
+        }
+      } else if (String(Number(quotaText)) !== String(orig.quotaLimitMicros ?? '')) {
+        patch.quotaLimitMicros = Number(quotaText)
       }
       const nextExpires = localInputToIso(form.expiresAt)
       const prevExpires = orig.expiresAt ? new Date(orig.expiresAt).toISOString() : ''
@@ -278,10 +314,11 @@ async function save() {
       const payload = {
         keyName: form.keyName,
         allowedModels: form.allowedModels,
-        rpmLimit: form.rpmLimit === '' ? null : Number(form.rpmLimit),
-        quotaLimitMicros: form.quotaLimitMicros === '' ? null : Number(form.quotaLimitMicros),
+        quotaLimitMicros: quotaText === '' ? null : Number(quotaText),
         expiresAt: form.expiresAt ? localInputToIso(form.expiresAt) : null,
       }
+      // 新建时 RPM 留空不发送，使用服务端默认 60
+      if (rpmText !== '') payload.rpmLimit = Number(rpmText)
       const res = await keysApi.create(payload)
       copied.value = false
       created.value = { ...res, keyName: form.keyName }
@@ -289,6 +326,7 @@ async function save() {
     showForm.value = false
     editing.value = null
     await load()
+    refreshMe()
   } catch (e) {
     formError.value = e.message || '保存失败'
   } finally {
@@ -320,5 +358,5 @@ async function copyKey() {
   }
 }
 
-onMounted(load)
+onMounted(reload)
 </script>

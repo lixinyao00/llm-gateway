@@ -4,10 +4,12 @@
       <div class="page-head">
         <div>
           <h1 class="page-title">用量统计</h1>
-          <p class="page-sub">调用概览与请求日志，可按 Key、模型、用户筛选。</p>
+          <p class="page-sub">调用概览与请求日志，可按 Key、模型、用户筛选；概览统计基于已记录请求。</p>
         </div>
         <button class="btn" type="button" :disabled="loading" @click="refreshAll">刷新</button>
       </div>
+
+      <p class="muted small" style="margin: -8px 0 12px">以下概览统计基于已记录的请求日志，并应用当前已查询的筛选条件。</p>
 
       <div class="stat-grid">
         <div class="stat">
@@ -48,7 +50,7 @@
           <button class="btn btn-sm btn-ghost" type="button" @click="resetFilters">重置</button>
           <div class="toolbar-spacer"></div>
           <label for="f-size">每页</label>
-          <select id="f-size" v-model.number="page.size" class="select select-sm" @change="search">
+          <select id="f-size" v-model.number="page.size" class="select select-sm" @change="changeSize">
             <option :value="10">10</option>
             <option :value="20">20</option>
             <option :value="50">50</option>
@@ -135,9 +137,13 @@ const loading = ref(false)
 const error = ref('')
 
 const filters = reactive({ keyId: '', model: '', userId: '' })
+// 已应用的筛选条件（点击查询/回车后生效），分页、刷新、概览与日志共用同一份快照
+const applied = reactive({ keyId: '', model: '', userId: '' })
 const page = reactive({ page: 1, size: 20 })
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / page.size)))
+
+let requestSeq = 0
 
 function statusClass(code) {
   const n = Number(code)
@@ -147,57 +153,89 @@ function statusClass(code) {
   return 'badge-warn'
 }
 
-async function loadOverview() {
+function filterParams() {
+  const params = {}
+  if (applied.keyId) params.keyId = applied.keyId
+  if (applied.model) params.model = applied.model
+  if (applied.userId) params.userId = applied.userId
+  return params
+}
+
+function snapshotFilters() {
+  applied.keyId = filters.keyId
+  applied.model = filters.model
+  applied.userId = filters.userId
+}
+
+async function loadOverview(seq) {
   try {
-    overview.value = await statsApi.overview()
+    const res = await statsApi.overview(filterParams())
+    if (seq !== requestSeq) return
+    overview.value = res
   } catch (e) {
+    if (seq !== requestSeq) return
     error.value = e.message || '加载概览失败'
   }
 }
 
-async function loadLogs() {
+async function loadLogs(seq) {
   loading.value = true
-  error.value = ''
   try {
-    const params = { page: page.page, size: page.size }
-    if (filters.keyId) params.keyId = filters.keyId
-    if (filters.model) params.model = filters.model
-    if (filters.userId) params.userId = filters.userId
+    const params = { ...filterParams(), page: page.page, size: page.size }
     const res = await statsApi.logs(params)
+    if (seq !== requestSeq) return
     items.value = res?.items || []
     total.value = res?.total || 0
     if (res?.page) page.page = res.page
     if (res?.size) page.size = res.size
   } catch (e) {
+    if (seq !== requestSeq) return
     error.value = e.message || '加载日志失败'
   } finally {
-    loading.value = false
+    if (seq === requestSeq) loading.value = false
   }
 }
 
+// 概览与日志使用同一份筛选快照并行加载；只接受最新一次请求的响应
+function loadAll() {
+  const seq = ++requestSeq
+  error.value = ''
+  loadLogs(seq)
+  loadOverview(seq)
+}
+
 function search() {
+  snapshotFilters()
   page.page = 1
-  loadLogs()
+  loadAll()
+}
+
+function changeSize() {
+  page.page = 1
+  loadAll()
 }
 
 function resetFilters() {
   filters.keyId = ''
   filters.model = ''
   filters.userId = ''
+  snapshotFilters()
   page.page = 1
-  loadLogs()
+  loadAll()
 }
 
 function go(p) {
   if (p < 1 || p > totalPages.value) return
   page.page = p
-  loadLogs()
+  loadAll()
 }
 
 function refreshAll() {
-  loadOverview()
-  loadLogs()
+  loadAll()
 }
 
-onMounted(refreshAll)
+onMounted(() => {
+  snapshotFilters()
+  loadAll()
+})
 </script>

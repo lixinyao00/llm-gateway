@@ -18,6 +18,18 @@
 </template>
 
 <script setup>
+import { onBeforeUnmount, onMounted } from 'vue'
+
 defineProps({ title: { type: String, default: '' } })
-defineEmits(['close'])
+const emit = defineEmits(['close'])
+
+function onKeydown(e) {
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    emit('close')
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeydown))
+onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 </script>

@@ -17,7 +17,7 @@ export const keysApi = {
 
 // ---- 统计与日志 ----
 export const statsApi = {
-  overview: () => api.get('/api/stats/overview'),
+  overview: (params) => api.get('/api/stats/overview', params),
   logs: (params) => api.get('/api/logs', params),
 }
 

@@ -206,10 +206,21 @@
             class="input"
             type="password"
             autocomplete="new-password"
-            :placeholder="editingChannel ? '留空表示不修改' : '请输入 API Key'"
-            :required="!editingChannel"
+            :placeholder="editingChannel ? (clearApiKey ? '保存后将清除原密钥' : '留空表示不修改') : '可选，Mock / Ollama 等可留空'"
+            :disabled="!!editingChannel && clearApiKey"
           />
-          <span v-if="editingChannel" class="hint">留空将保留原有密钥。</span>
+          <template v-if="editingChannel">
+            <label v-if="hasOriginalKey" class="small" style="display: inline-flex; align-items: center; gap: 6px; margin-top: 4px; cursor: pointer">
+              <input type="checkbox" :checked="clearApiKey" @change="toggleClearApiKey($event.target.checked)" />
+              <span>清除原密钥</span>
+            </label>
+            <span v-if="clearApiKey" class="hint">保存后将移除原有密钥（该渠道将以无密钥方式调用上游）。</span>
+            <span v-else-if="originChanged" class="hint" style="color: var(--danger, #c0392b)">
+              Base URL 的源（协议 / 主机 / 端口）已变更，请填写新的 API Key 或勾选「清除原密钥」。
+            </span>
+            <span v-else class="hint">留空将保留原有密钥。</span>
+          </template>
+          <span v-else class="hint">无需鉴权的上游（如 Mock / Ollama）可留空，服务端将不发送上游鉴权头。</span>
         </div>
         <div class="field">
           <label for="ch-models">模型</label>
@@ -270,7 +281,7 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import AppShell from '../components/AppShell.vue'
 import Modal from '../components/Modal.vue'
 import { adminApi } from '../api'
@@ -291,6 +302,30 @@ const health = ref([])
 const showChannelForm = ref(false)
 const editingChannel = ref(null)
 const channelForm = reactive({ name: '', provider: '', baseUrl: '', apiKey: '', models: '', weight: '', status: 'ENABLED' })
+const clearApiKey = ref(false)
+
+function urlOrigin(url) {
+  try {
+    return new URL(String(url || '').trim()).origin
+  } catch {
+    return ''
+  }
+}
+
+const hasOriginalKey = computed(() => !!(editingChannel.value && editingChannel.value.apiKey))
+const originChanged = computed(() => {
+  const orig = editingChannel.value
+  if (!orig || !hasOriginalKey.value) return false
+  const before = urlOrigin(orig.baseUrl)
+  const after = urlOrigin(channelForm.baseUrl)
+  return !before || !after || before !== after
+})
+
+function toggleClearApiKey(checked) {
+  clearApiKey.value = !!checked
+  if (checked) channelForm.apiKey = ''
+  formError.value = ''
+}
 
 const quotaUser = ref(null)
 const quotaForm = reactive({ quotaLimitMicros: '' })
@@ -380,6 +415,7 @@ function resetChannelForm() {
   channelForm.models = ''
   channelForm.weight = ''
   channelForm.status = 'ENABLED'
+  clearApiKey.value = false
   formError.value = ''
 }
 
@@ -414,6 +450,17 @@ async function saveChannel() {
     formError.value = '请填写完整的渠道信息'
     return
   }
+  const editing = editingChannel.value
+  const newKey = channelForm.apiKey
+  const clearing = !!editing && hasOriginalKey.value && clearApiKey.value
+  if (editing && clearing && newKey) {
+    formError.value = '不能同时清除原密钥和设置新密钥，请二选一'
+    return
+  }
+  if (editing && hasOriginalKey.value && !clearing && !newKey && originChanged.value) {
+    formError.value = 'Base URL 的源（协议 / 主机 / 端口）已变更，请填写新的 API Key 或勾选「清除原密钥」'
+    return
+  }
   saving.value = true
   try {
     const payload = {
@@ -424,9 +471,15 @@ async function saveChannel() {
       weight: channelForm.weight === '' ? 1 : Number(channelForm.weight),
       status: channelForm.status,
     }
-    if (channelForm.apiKey || !editingChannel.value) payload.apiKey = channelForm.apiKey
-    if (editingChannel.value) {
-      await adminApi.updateChannel(editingChannel.value.id, payload)
+    if (clearing) {
+      // 明确清除：发送 clearApiKey，且不携带 apiKey
+      payload.clearApiKey = true
+    } else if (newKey) {
+      payload.apiKey = newKey
+    }
+    // 新建或编辑留空且未清除时省略 apiKey：新建为空（如 Mock / Ollama），编辑为保留原密钥
+    if (editing) {
+      await adminApi.updateChannel(editing.id, payload)
     } else {
       await adminApi.createChannel(payload)
     }

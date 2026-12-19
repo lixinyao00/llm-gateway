@@ -2,7 +2,13 @@ export function fmtMicros(v) {
   if (v === null || v === undefined || v === '') return '—'
   const n = Number(v)
   if (Number.isNaN(n)) return String(v)
-  return `¥${(n / 1_000_000).toFixed(4)}`
+  // 保留微元精度：先取整到最接近的微元，再精确拆分整数元与小数部分，避免浮点误差
+  const micros = Math.round(n)
+  const sign = micros < 0 ? '-' : ''
+  const abs = Math.abs(micros)
+  const yuan = Math.floor(abs / 1_000_000)
+  const frac = String(abs % 1_000_000).padStart(6, '0')
+  return `${sign}¥${yuan}.${frac}`
 }
 
 export function fmtNumber(v) {
