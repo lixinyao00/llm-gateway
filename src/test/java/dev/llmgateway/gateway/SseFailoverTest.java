@@ -253,6 +253,59 @@ class SseFailoverTest {
         assertThat(freeCaptor.getValue().costMicros()).isZero();
     }
 
+    @Test
+    void chatRequestAcceptsNullOptionalsLargeOutputLimitAndDualTokenLimits() throws Exception {
+        var json = new ObjectMapper();
+
+        // Large output limit for coding agents (e.g. 65536)
+        var large = ChatRequest.from((ObjectNode) json.readTree("""
+                {"model":"m","max_tokens":65536,"messages":[{"role":"user","content":"hi"}]}
+                """));
+        assertThat(large.estimatedCompletionTokens()).isEqualTo(65536);
+
+        // JSON null optional fields are accepted and stripped
+        var nulls = ChatRequest.from((ObjectNode) json.readTree("""
+                {"model":"m","stream":null,"max_tokens":null,"max_completion_tokens":null,"n":null,"stream_options":null,"messages":[{"role":"user","content":"hi"}]}
+                """));
+        assertThat(nulls.stream()).isFalse();
+        assertThat(nulls.estimatedCompletionTokens()).isEqualTo(ChatRequest.DEFAULT_MAX_OUTPUT_TOKENS);
+        var nullsNode = json.readTree(nulls.payload());
+        assertThat(nullsNode.has("stream")).isFalse();
+        assertThat(nullsNode.has("max_completion_tokens")).isFalse();
+        assertThat(nullsNode.has("n")).isFalse();
+        assertThat(nullsNode.has("stream_options")).isFalse();
+        assertThat(nullsNode.path("max_tokens").asInt()).isEqualTo(ChatRequest.DEFAULT_MAX_OUTPUT_TOKENS);
+
+        // stream: true with stream_options: null injects include_usage = true
+        var streamNullOpts = ChatRequest.from((ObjectNode) json.readTree("""
+                {"model":"m","stream":true,"stream_options":null,"messages":[{"role":"user","content":"hi"}]}
+                """));
+        assertThat(json.readTree(streamNullOpts.payload()).path("stream_options").path("include_usage").asBoolean()).isTrue();
+
+        // Both max_tokens and max_completion_tokens non-null: keep max_completion_tokens, remove redundant max_tokens
+        var dual = ChatRequest.from((ObjectNode) json.readTree("""
+                {"model":"m","max_tokens":4096,"max_completion_tokens":65536,"messages":[{"role":"user","content":"hi"}]}
+                """));
+        var dualNode = json.readTree(dual.payload());
+        assertThat(dualNode.has("max_tokens")).isFalse();
+        assertThat(dualNode.path("max_completion_tokens").asInt()).isEqualTo(65536);
+        assertThat(dual.estimatedCompletionTokens()).isEqualTo(65536);
+
+        // stream: false strips stream_options
+        var nonStreamOpts = ChatRequest.from((ObjectNode) json.readTree("""
+                {"model":"m","stream":false,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}
+                """));
+        assertThat(json.readTree(nonStreamOpts.payload()).has("stream_options")).isFalse();
+
+        // Invalid values still throw 400
+        assertThatThrownBy(() -> ChatRequest.from((ObjectNode) json.readTree("""
+                {"model":"m","max_tokens":0,"messages":[{"role":"user","content":"hi"}]}
+                """))).isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.status).isEqualTo(400));
+        assertThatThrownBy(() -> ChatRequest.from((ObjectNode) json.readTree("""
+                {"model":"m","max_tokens":300000,"messages":[{"role":"user","content":"hi"}]}
+                """))).isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.status).isEqualTo(400));
+    }
+
     private static ModelPricingService defaultPricing() {
         var pricing = mock(ModelPricingService.class);
         when(pricing.rateFor(anyString())).thenReturn(ModelPricingService.DEFAULT_RATE);

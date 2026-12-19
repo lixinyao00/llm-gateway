@@ -21,6 +21,10 @@ public class ApiErrors {
     @ExceptionHandler(ApiException.class)
     ResponseEntity<?> api(ApiException error, HttpServletRequest request) {
         boolean gateway = request.getRequestURI().startsWith("/v1/");
+        if (gateway && error.status >= 400) {
+            log.warn("Gateway {} {} -> {} {} ({})", request.getMethod(), request.getRequestURI(),
+                    error.status, error.code, error.getMessage());
+        }
         Object body = gateway ? openAi(error) : Map.of("message", error.getMessage(), "code", error.code);
         return ResponseEntity.status(error.status).body(body);
     }
@@ -28,6 +32,9 @@ public class ApiErrors {
     @ExceptionHandler({HttpMessageNotReadableException.class, MethodArgumentNotValidException.class,
             ConstraintViolationException.class, MethodArgumentTypeMismatchException.class})
     ResponseEntity<?> invalid(Exception error, HttpServletRequest request) {
+        if (request.getRequestURI().startsWith("/v1/")) {
+            log.warn("Gateway invalid request on {} ({})", request.getRequestURI(), error.getClass().getSimpleName());
+        }
         String message = "Invalid request parameters";
         if (error instanceof MethodArgumentNotValidException validation
                 && validation.getBindingResult().getFieldError() != null) {

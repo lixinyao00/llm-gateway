@@ -189,6 +189,7 @@ public class ChatProxy {
                         }
                         if (!response.isSuccessful()) {
                             if (status >= 400 && status < 500) {
+                                log.warn("Upstream channel {} returned HTTP {} for request {}", channel.id, status, id);
                                 attempt.success();
                                 throw new ApiException(status, "upstream_rejected", "Upstream rejected the request");
                             }
