@@ -42,6 +42,8 @@ const EXACT = {
   'Limit is below recorded quota usage': '额度上限不能低于已用或在途预扣额度',
   'Key name must be 1–80 characters': '名称长度需为 1–80 个字符',
   'expiresAt must be an ISO-8601 instant': '过期时间格式不正确',
+  'Expiration must be in the future': '过期时间必须晚于当前时间',
+  "Reduce this API key's limit to the current account quota first": '请先将子 Key 额度降至当前账号额度以内',
   'Model list is too long': '模型列表过长',
   'Invalid model name': '模型名称无效（不能包含空白或控制字符，且不超过 128 个字符）',
   // 用户与渠道管理
@@ -89,6 +91,7 @@ export function translateApiError(message, status) {
   // 已是中文的信息直接返回
   if (/[一-鿿]/.test(raw)) return raw
   if (EXACT[raw]) return EXACT[raw]
+  if (raw.startsWith('Models are not configured: ')) return `未配置以下模型：${raw.slice(27)}`
 
   // 降额阻塞等带 Key 编号的信息：保留后缀中的编号与详情
   let m = raw.match(/^Limit is below (?:an )?existing API key limits?(?:\(s\))?(.*)$/i)

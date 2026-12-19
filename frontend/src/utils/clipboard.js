@@ -9,8 +9,8 @@ export async function copyText(text) {
   } catch {
     // 继续尝试兼容方案
   }
+  const area = document.createElement('textarea')
   try {
-    const area = document.createElement('textarea')
     area.value = value
     area.setAttribute('readonly', '')
     area.style.position = 'fixed'
@@ -18,10 +18,10 @@ export async function copyText(text) {
     area.style.opacity = '0'
     document.body.appendChild(area)
     area.select()
-    const ok = document.execCommand('copy')
-    document.body.removeChild(area)
-    return ok
+    return document.execCommand('copy')
   } catch {
     return false
+  } finally {
+    area.remove()
   }
 }

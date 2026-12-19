@@ -65,6 +65,6 @@ export function buildCurlExample(baseUrl) {
     `curl ${baseUrl}/chat/completions \\`,
     `  -H "Authorization: Bearer ${KEY_PLACEHOLDER}" \\`,
     `  -H "Content-Type: application/json" \\`,
-    `  -d '{"model":"${MODEL_PLACEHOLDER}","messages":[{"role":"user","content":"你好"}]}'`,
+    `  -d '{"model":"${MODEL_PLACEHOLDER}","messages":[{"role":"user","content":"你好"}],"max_tokens":128}'`,
   ].join('\n')
 }

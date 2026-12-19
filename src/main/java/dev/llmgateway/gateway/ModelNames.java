@@ -14,7 +14,7 @@ public final class ModelNames {
         if (input.length() > 1024) {
             throw ApiException.invalid("Model list is too long");
         }
-        var models = parse(input.replace('，', ','));
+        var models = parse(input.replace('，', ',').replace('、', ','));
         models.forEach(ModelNames::validate);
         return String.join(",", models);
     }

@@ -29,7 +29,7 @@
               <input id="gateway-base-url" class="input mono" type="text" readonly :value="baseUrl" />
               <button class="btn btn-sm" type="button" @click="copyBaseUrl">{{ baseCopied ? '已复制' : '复制 Base URL' }}</button>
             </div>
-            <span class="hint">OpenAI 兼容客户端将 Base URL 设为上述地址；路径前缀 {{ basePath }} 来自当前网关配置。</span>
+            <span class="hint">在 OpenAI 兼容客户端填写以上地址。用子 Key 调用 <code>GET {{ basePath }}/models</code> 可以查询它实际可用的模型。</span>
           </div>
           <div class="field">
             <label for="gateway-curl">最小 curl 示例</label>
@@ -53,7 +53,7 @@
             <div v-else-if="!availableModels.length" class="alert alert-warn">
               当前所有模型均暂不可用（已禁用或上游不可用），新请求将无法成功，请等待管理员恢复渠道或模型。
             </div>
-            <div v-else class="tag-list">
+            <div v-if="catalogModels.length" class="tag-list">
               <span v-for="m in catalogModels" :key="m.id" class="tag" :class="{ 'tag-off': m.status !== 'AVAILABLE' }">
                 {{ m.id }} · {{ modelStatusLabel(m.status) }}
               </span>
@@ -302,7 +302,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import AppShell from '../components/AppShell.vue'
 import Modal from '../components/Modal.vue'
 import { keysApi } from '../api'
@@ -402,10 +402,9 @@ const expiryPastWarning = computed(() => expiryIsPast.value)
 const expiryBlocksSubmit = computed(() => expiryIsPast.value && expiryTouched.value)
 
 function effectiveStatusOf(k) {
-  const s = String(k?.effectiveStatus || '').toUpperCase()
-  if (s === 'ACTIVE' || s === 'REVOKED' || s === 'EXPIRED') return s
-  if (String(k?.status || '').toUpperCase() === 'REVOKED') return 'REVOKED'
-  if (k?.expiresAt && new Date(k.expiresAt).getTime() <= Date.now()) return 'EXPIRED'
+  const status = k.effectiveStatus || k.status
+  if (status === 'REVOKED' || status === 'EXPIRED') return status
+  if (k.expiresAt && new Date(k.expiresAt).getTime() <= nowTick.value) return 'EXPIRED'
   return 'ACTIVE'
 }
 
@@ -425,6 +424,7 @@ function keyStatusClass(status) {
 
 // 按 Key 的授权范围与当前可用目录求交集
 function keyModelView(k) {
+  if (effectiveStatusOf(k) !== 'ACTIVE') return { all: false, models: [], unavailableCount: 0 }
   const allowed = parseModels(k.allowedModels)
   const available = availableIds.value
   if (!allowed.length) {
@@ -656,5 +656,10 @@ async function copyCurl() {
   curlCopied.value = await copyText(curlExample.value)
 }
 
-onMounted(reload)
+let expiryTimer
+onMounted(() => {
+  reload()
+  expiryTimer = window.setInterval(() => { nowTick.value = Date.now() }, 1000)
+})
+onUnmounted(() => window.clearInterval(expiryTimer))
 </script>
