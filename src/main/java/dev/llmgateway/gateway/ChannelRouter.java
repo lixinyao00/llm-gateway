@@ -7,6 +7,7 @@ import org.springframework.stereotype.Component;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 
@@ -32,9 +33,25 @@ public class ChannelRouter {
                 .filter(model -> allowed.isEmpty() || allowed.contains(model)).distinct().sorted().toList();
     }
 
+    public List<ModelAvailability> modelDirectory() {
+        var byModel = new TreeMap<String, ModelStatus>();
+        for (var channel : channels.configured()) {
+            ModelStatus status = !"ENABLED".equals(channel.status) ? ModelStatus.DISABLED
+                    : canRoute(channel) ? ModelStatus.AVAILABLE : ModelStatus.UNAVAILABLE;
+            for (String model : ModelNames.parse(channel.models)) {
+                byModel.merge(model, status, (a, b) -> a.compareTo(b) >= 0 ? a : b);
+            }
+        }
+        return byModel.entrySet().stream().map(entry -> new ModelAvailability(entry.getKey(), entry.getValue())).toList();
+    }
+
+    boolean canRoute(UpstreamChannel channel) {
+        return breaker(channel.id).snapshot().state() != CircuitBreaker.State.OPEN;
+    }
+
     public Attempt next(List<UpstreamChannel> remaining) {
         List<UpstreamChannel> eligible = new ArrayList<>(remaining);
-        eligible.removeIf(channel -> breaker(channel.id).snapshot().state() == CircuitBreaker.State.OPEN);
+        eligible.removeIf(channel -> !canRoute(channel));
         while (!eligible.isEmpty()) {
             long total = eligible.stream().mapToLong(channel -> channel.weight).sum();
             long draw = ThreadLocalRandom.current().nextLong(total);
@@ -64,6 +81,10 @@ public class ChannelRouter {
     public void reset(long channelId) {
         breakers.remove(channelId);
     }
+
+    public enum ModelStatus { DISABLED, UNAVAILABLE, AVAILABLE }
+
+    public record ModelAvailability(String id, ModelStatus status) {}
 
     public record Attempt(UpstreamChannel channel, CircuitBreaker breaker, long permit) {
         void success() { breaker.success(permit); }

@@ -10,6 +10,7 @@ import dev.llmgateway.config.ApiErrors;
 import dev.llmgateway.config.ApiException;
 import dev.llmgateway.config.AppProperties;
 import dev.llmgateway.model.UpstreamChannel;
+import dev.llmgateway.model.ApiCallLog;
 import okhttp3.Call;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
@@ -78,17 +79,26 @@ public class ChatProxy {
         if (candidates.isEmpty()) {
             throw new ApiException(404, "model_not_found", "Model not found");
         }
+        var available = candidates.stream().filter(router::canRoute).toList();
+        if (available.isEmpty()) {
+            throw new ApiException(503, "model_temporarily_unavailable", "All enabled channels for this model are temporarily unavailable");
+        }
         if (!limiter.allow(key.keyId(), key.rpmLimit(), requestId)) {
             throw new ApiException(429, "rate_limit_exceeded", "API key RPM limit exceeded");
         }
-        boolean mock = candidates.stream().allMatch(channel -> "mock".equalsIgnoreCase(channel.provider));
-        Session session = new Session(key, chat, requestId, mock ? 2 : chat.estimate());
-        quota.reserve(key, session.event(504, session.reserved, "Reservation recovered after request deadline"));
+        boolean mock = available.stream().allMatch(channel -> "mock".equalsIgnoreCase(channel.provider));
+        Session session = new Session(key, chat, requestId, mock ? 2L * ChatRequest.TOKEN_PRICE_MICROS : chat.estimate());
+        try {
+            quota.reserve(key, session.event(504, session.reserved, ApiCallLog.RECOVERED_RESERVATION));
+        } catch (ApiException rejected) {
+            limiter.release(key.keyId(), requestId);
+            throw rejected;
+        }
         session.result.onTimeout(session::cancelBeforeStream);
         session.result.onError(error -> session.cancelBeforeStream());
         session.result.onCompletion(session::cancelBeforeStream);
         try {
-            io.execute(() -> session.run(new ArrayList<>(candidates)));
+            io.execute(() -> session.run(new ArrayList<>(available)));
         } catch (RejectedExecutionException busy) {
             session.finish(null, ApiException.unavailable("Upstream workers are busy"));
         }
@@ -348,10 +358,14 @@ public class ChatProxy {
             if (heartbeat != null) {
                 heartbeat.cancel(false);
             }
-            long expected = promptTokens >= 0 ? promptTokens + completionTokens : consumed ? reserved : 0;
+            boolean estimated = promptTokens < 0 && consumed;
+            long expected = promptTokens >= 0 ? (promptTokens + completionTokens) * ChatRequest.TOKEN_PRICE_MICROS
+                    : estimated ? reserved : 0;
             try {
-                String detail = cancelled ? "Client disconnected or timed out"
-                        : error != null ? error.getMessage() : promptTokens < 0 ? "Upstream usage missing, charged estimate" : null;
+                String detail = cancelled ? "Client disconnected or timed out" : error != null ? error.getMessage() : null;
+                if (estimated) {
+                    detail = detail == null ? ApiCallLog.ESTIMATED_USAGE : detail + "; " + ApiCallLog.ESTIMATED_USAGE;
+                }
                 long charged = audit.settle(event(cancelled ? 499 : error == null ? 200 : error.status, expected, detail));
                 if (charged < expected) {
                     error = new ApiException(429, "insufficient_quota", "Actual usage exceeds available quota");

@@ -46,7 +46,7 @@ public class ApiErrors {
     public static Map<String, ?> openAi(ApiException error) {
         String type = switch (error.status) {
             case 401 -> "authentication_error";
-            case 429 -> "rate_limit_exceeded";
+            case 429 -> "insufficient_quota".equals(error.code) ? "insufficient_quota" : "rate_limit_exceeded";
             default -> error.status >= 500 ? "server_error" : "invalid_request_error";
         };
         return Map.of("error", Map.of("message", error.getMessage(), "type", type, "code", error.code));

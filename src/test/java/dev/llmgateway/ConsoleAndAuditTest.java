@@ -1,16 +1,19 @@
 package dev.llmgateway;
 
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rabbitmq.client.Channel;
 import dev.llmgateway.auth.KeyAuthenticator;
 import dev.llmgateway.billing.AuditConsumer;
 import dev.llmgateway.billing.AuditEvent;
+import dev.llmgateway.gateway.ChannelRouter;
 import dev.llmgateway.mapper.ApiCallLogMapper;
 import dev.llmgateway.mapper.QuotaLedgerMapper;
 import dev.llmgateway.mapper.SysUserMapper;
 import dev.llmgateway.mapper.UpstreamChannelMapper;
 import dev.llmgateway.mapper.VirtualApiKeyMapper;
+import dev.llmgateway.model.VirtualApiKey;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.amqp.core.Message;
@@ -64,6 +67,7 @@ class ConsoleAndAuditTest {
     @Autowired ApiCallLogMapper logs;
     @Autowired QuotaLedgerMapper ledger;
     @Autowired UpstreamChannelMapper channels;
+    @Autowired ChannelRouter router;
     @MockitoBean StringRedisTemplate redis;
 
     private Map<String, String> cache;
@@ -94,6 +98,8 @@ class ConsoleAndAuditTest {
             }
             return (long) names.size();
         });
+        when(redis.execute(any(RedisScript.class), anyList(), eq("install"), anyString(), anyString(), anyString(), anyString()))
+                .thenReturn(1L);
     }
 
     @Test
@@ -208,6 +214,76 @@ class ConsoleAndAuditTest {
         long id = call(body(bearer(post("/api/keys"), user.token), Map.of("keyName", "defaults")), 201)
                 .get("id").asLong();
         assertThat(keyRows.selectById(id).rpmLimit).isEqualTo(60);
+    }
+
+    @Test
+    void modelDirectoryDescribesAvailabilityAndNewKeysValidateModelIds() throws Exception {
+        String admin = login("admin");
+        var user = newUser();
+        channel(admin, "catalog-active,catalog-shared", "ENABLED");
+        long offline = channel(admin, "catalog-offline,catalog-shared", "DISABLED");
+        long open = channel(admin, "catalog-open", "ENABLED");
+        var breaker = router.breaker(open);
+        for (int failure = 0; failure < 3; failure++) {
+            breaker.failure(breaker.acquire());
+        }
+        var me = call(bearer(get("/api/auth/me"), user.token), 200);
+        assertThat(me.path("gateway").path("basePath").asText()).isEqualTo("/v1");
+        assertThat(me.path("gateway").path("tokenPriceMicros").asInt()).isEqualTo(1);
+        var statuses = new HashMap<String, String>();
+        me.path("gateway").path("models").forEach(model -> statuses.put(model.path("id").asText(), model.path("status").asText()));
+        assertThat(statuses).containsEntry("catalog-active", "AVAILABLE").containsEntry("catalog-shared", "AVAILABLE")
+                .containsEntry("catalog-open", "UNAVAILABLE").containsEntry("catalog-offline", "DISABLED");
+        assertThat(me.toString()).doesNotContain("mock.test", "apiKey");
+        var channelHealth = call(bearer(get("/api/admin/health/channels"), admin), 200);
+        assertThat(itemById(channelHealth, offline).path("enabled").asBoolean(true)).isFalse();
+
+        mvc.perform(body(bearer(post("/api/keys"), user.token), Map.of("keyName", "typo", "allowedModels", "catalog-typo")))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("unknown_allowed_models"));
+        var key = call(body(bearer(post("/api/keys"), user.token), Map.of("keyName", "known",
+                "allowedModels", "catalog-active，catalog-offline")), 201);
+        assertThat(keyRows.selectById(key.path("id").asLong()).allowedModels).isEqualTo("catalog-active,catalog-offline");
+        var available = call(bearer(get("/v1/models"), key.path("apiKey").asText()), 200).path("data");
+        assertThat(available.size()).isEqualTo(1);
+        assertThat(available.get(0).path("id").asText()).isEqualTo("catalog-active");
+    }
+
+    @Test
+    void expiredKeysAreDistinguishedAndOnlyUsableKeysBlockAnAccountReduction() throws Exception {
+        String admin = login("admin");
+        var user = newUser();
+        String past = "2020-01-01T00:00:00Z";
+        mvc.perform(body(bearer(post("/api/keys"), user.token), Map.of("keyName", "expires", "expiresAt", past)))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("invalid_expiration"));
+        var expired = call(body(bearer(post("/api/keys"), user.token), Map.of("keyName", "will expire")), 201);
+        long expiredId = expired.path("id").asLong();
+        keyRows.update(null, new UpdateWrapper<VirtualApiKey>().eq("id", expiredId).set("expires_at", Instant.parse(past)));
+        var revoked = call(body(bearer(post("/api/keys"), user.token), Map.of("keyName", "active")), 201);
+        long revokedId = revoked.path("id").asLong();
+        mvc.perform(body(bearer(put("/api/admin/users/{id}/quota", user.id), admin), Map.of("quotaLimitMicros", 500)))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("key_limits_exceed_account"))
+                .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("#" + revokedId)));
+        mvc.perform(bearer(post("/api/keys/{id}/revoke", revokedId), user.token)).andExpect(status().isOk());
+        mvc.perform(body(bearer(put("/api/admin/users/{id}/quota", user.id), admin), Map.of("quotaLimitMicros", 500)))
+                .andExpect(status().isOk());
+        var userKeys = call(bearer(get("/api/keys"), user.token), 200);
+        assertThat(itemById(userKeys, expiredId).path("effectiveStatus").asText()).isEqualTo("EXPIRED");
+        mvc.perform(bearer(get("/v1/models"), expired.path("apiKey").asText())).andExpect(status().isUnauthorized());
+        mvc.perform(body(bearer(put("/api/keys/{id}", expiredId), user.token), json.createObjectNode().putNull("expiresAt")))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("key_above_account_quota"));
+    }
+
+    private long channel(String admin, String models, String status) throws Exception {
+        return call(body(bearer(post("/api/admin/channels"), admin), Map.of("name", models, "provider", "Mock",
+                "baseUrl", "http://mock.test/v1", "models", models, "weight", 1, "status", status)), 201)
+                .path("id").asLong();
+    }
+
+    private static JsonNode itemById(JsonNode items, long id) {
+        for (var item : items) {
+            if (item.path("id").asLong() == id) return item;
+        }
+        throw new AssertionError("Missing item " + id);
     }
 
     @Test

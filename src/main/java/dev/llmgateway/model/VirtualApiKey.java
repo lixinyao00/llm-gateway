@@ -23,4 +23,8 @@ public class VirtualApiKey {
     public Instant expiresAt;
     public Instant createdAt;
     public Instant updatedAt;
+
+    public boolean expiredAt(Instant now) {
+        return expiresAt != null && !expiresAt.isAfter(now);
+    }
 }

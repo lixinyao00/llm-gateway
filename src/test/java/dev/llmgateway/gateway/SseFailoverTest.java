@@ -6,6 +6,7 @@ import dev.llmgateway.auth.KeyIdentity;
 import dev.llmgateway.billing.AuditEvent;
 import dev.llmgateway.billing.AuditRelay;
 import dev.llmgateway.billing.QuotaService;
+import dev.llmgateway.config.ApiException;
 import dev.llmgateway.model.UpstreamChannel;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
@@ -27,10 +28,37 @@ import java.util.ArrayDeque;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 class SseFailoverTest {
+    @Test
+    void quotaRejectionReleasesTheRpmSlotAndOpenChannelsSkipAdmission() {
+        var model = channel(1, "primary");
+        var router = mock(ChannelRouter.class);
+        var limiter = mock(SlidingWindowLimiter.class);
+        var quota = mock(QuotaService.class);
+        var audit = mock(AuditRelay.class);
+        var proxy = new ChatProxy(router, mock(ChannelSecrets.class), limiter, quota, audit, new OkHttpClient(),
+                new ObjectMapper(), immediateExecutor(), mock(ThreadPoolTaskScheduler.class));
+        var key = new KeyIdentity(2, 1, "mock", 1, 500, 0, 1, 500, 0, 1, null);
+        var request = new ChatRequest("mock", false, "{}", 1024);
+        when(router.candidates("mock")).thenReturn(List.of(model));
+        assertThatThrownBy(() -> proxy.forward(key, request, "no-route")).isInstanceOfSatisfying(ApiException.class,
+                error -> assertThat(error.code).isEqualTo("model_temporarily_unavailable"));
+        verifyNoInteractions(limiter, quota, audit);
+
+        when(router.canRoute(model)).thenReturn(true);
+        when(limiter.allow(2, 1, "quota-rejected")).thenReturn(true);
+        doThrow(new ApiException(429, "insufficient_quota", "Too little quota")).when(quota).reserve(eq(key), any());
+        assertThatThrownBy(() -> proxy.forward(key, request, "quota-rejected")).isInstanceOfSatisfying(ApiException.class,
+                error -> assertThat(error.code).isEqualTo("insufficient_quota"));
+        verify(limiter).release(2, "quota-rejected");
+        verifyNoInteractions(audit);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void upstreamAuthFailureCountsAndOnlyReturns502WithoutBackup(boolean withBackup) throws Exception {
@@ -46,6 +74,7 @@ class SseFailoverTest {
             attempts.add(new ChannelRouter.Attempt(backup, backupBreaker, backupBreaker.acquire()));
         }
         when(router.candidates("mock")).thenReturn(withBackup ? List.of(primary, backup) : List.of(primary));
+        when(router.canRoute(any())).thenReturn(true);
         when(router.next(any())).thenAnswer(call -> attempts.poll());
         var http = new OkHttpClient.Builder().addInterceptor(chain -> {
             boolean rejected = chain.request().url().host().equals("primary");
@@ -88,6 +117,7 @@ class SseFailoverTest {
         var breaker = new CircuitBreaker(1, Duration.ofSeconds(30), System::nanoTime);
         var backupBreaker = new CircuitBreaker(1, Duration.ofSeconds(30), System::nanoTime);
         when(router.candidates("mock")).thenReturn(List.of(primary, backup));
+        when(router.canRoute(any())).thenReturn(true);
         when(router.next(any())).thenReturn(new ChannelRouter.Attempt(primary, breaker, breaker.acquire()),
                 new ChannelRouter.Attempt(backup, backupBreaker, backupBreaker.acquire()));
         var http = new OkHttpClient.Builder().addInterceptor(chain -> {

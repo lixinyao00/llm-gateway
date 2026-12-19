@@ -20,10 +20,23 @@ public class SlidingWindowLimiter {
 
     public boolean allow(long keyId, int rpm, String requestId) {
         try {
-            Long result = redis.execute(SCRIPT, List.of("gw:rpm:" + keyId), Integer.toString(rpm), requestId);
+            Long result = redis.execute(SCRIPT, List.of(window(keyId)), Integer.toString(rpm), requestId);
             return Long.valueOf(1).equals(result);
         } catch (DataAccessException unavailable) {
-            return local.allow(keyId, rpm);
+            return local.allow(keyId, rpm, requestId);
         }
+    }
+
+    public void release(long keyId, String requestId) {
+        local.release(keyId, requestId);
+        try {
+            redis.opsForZSet().remove(window(keyId), requestId);
+        } catch (DataAccessException unavailable) {
+            // If Redis is unreachable, the admission will age out of its sliding window.
+        }
+    }
+
+    private static String window(long keyId) {
+        return "gw:rpm:" + keyId;
     }
 }

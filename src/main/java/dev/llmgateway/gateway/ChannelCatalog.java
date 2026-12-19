@@ -20,7 +20,7 @@ public class ChannelCatalog {
     private final UpstreamChannelMapper channels;
     private final ChannelSecrets secrets;
     private final AtomicLong cacheRevision = new AtomicLong();
-    private List<UpstreamChannel> enabled = List.of();
+    private List<UpstreamChannel> configured = List.of();
     private long loadedRevision = -1;
     private long refreshedAt;
 
@@ -33,15 +33,19 @@ public class ChannelCatalog {
         return channels.selectList(new QueryWrapper<UpstreamChannel>().orderByDesc("id"));
     }
 
-    public synchronized List<UpstreamChannel> enabled() {
+    public List<UpstreamChannel> enabled() {
+        return configured().stream().filter(channel -> "ENABLED".equals(channel.status)).toList();
+    }
+
+    public synchronized List<UpstreamChannel> configured() {
         long revision = cacheRevision.get();
         long now = System.nanoTime();
         if (loadedRevision != revision || now - refreshedAt >= 2_000_000_000L) {
-            enabled = List.copyOf(channels.selectList(new QueryWrapper<UpstreamChannel>().eq("status", "ENABLED")));
+            configured = List.copyOf(channels.selectList(new QueryWrapper<UpstreamChannel>()));
             loadedRevision = revision;
             refreshedAt = now;
         }
-        return enabled;
+        return configured;
     }
 
     @Transactional

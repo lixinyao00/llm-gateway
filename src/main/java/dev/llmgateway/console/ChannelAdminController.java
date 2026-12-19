@@ -53,7 +53,8 @@ public class ChannelAdminController {
     List<ChannelHealth> health() {
         return channels.all().stream().map(channel -> {
             var state = router.breaker(channel.id).snapshot();
-            return new ChannelHealth(channel.id, channel.name, state.state(), state.failures());
+            return new ChannelHealth(channel.id, channel.name, state.state(), state.failures(),
+                    "ENABLED".equals(channel.status));
         }).toList();
     }
 
@@ -77,5 +78,5 @@ public class ChannelAdminController {
         }
     }
 
-    record ChannelHealth(long id, String name, CircuitBreaker.State state, int failures) {}
+    record ChannelHealth(long id, String name, CircuitBreaker.State state, int failures, boolean enabled) {}
 }

@@ -105,12 +105,14 @@ class RoutingAndRateTest {
 
         var clock = new AtomicLong();
         var local = new LocalSlidingWindow(1, 2, clock::get);
-        assertThat(local.allow(1, 5)).isTrue();
-        assertThat(local.allow(2, 5)).isFalse();
-        assertThat(local.allow(1, 5)).isTrue();
-        assertThat(local.allow(1, 5)).isFalse();
+        assertThat(local.allow(1, 5, "first")).isTrue();
+        assertThat(local.allow(2, 5, "other")).isFalse();
+        assertThat(local.allow(1, 5, "second")).isTrue();
+        assertThat(local.allow(1, 5, "third")).isFalse();
+        local.release(1, "first");
+        assertThat(local.allow(1, 2, "retry")).isTrue();
         clock.addAndGet(Duration.ofSeconds(60).toNanos());
-        assertThat(local.allow(2, 5)).isTrue();
+        assertThat(local.allow(2, 5, "other")).isTrue();
     }
 
     private static UpstreamChannel channel(long id, int weight) {
@@ -118,6 +120,7 @@ class RoutingAndRateTest {
         channel.id = id;
         channel.models = "mock";
         channel.weight = weight;
+        channel.status = "ENABLED";
         return channel;
     }
 }

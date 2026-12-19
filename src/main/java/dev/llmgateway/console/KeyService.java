@@ -7,6 +7,7 @@ import dev.llmgateway.auth.ConsolePrincipal;
 import dev.llmgateway.auth.KeyAuthenticator;
 import dev.llmgateway.billing.QuotaAccounts;
 import dev.llmgateway.config.ApiException;
+import dev.llmgateway.gateway.ChannelRouter;
 import dev.llmgateway.gateway.ModelNames;
 import dev.llmgateway.mapper.SysUserMapper;
 import dev.llmgateway.mapper.VirtualApiKeyMapper;
@@ -21,6 +22,7 @@ import java.time.format.DateTimeParseException;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 @Service
 public class KeyService {
@@ -28,14 +30,16 @@ public class KeyService {
     private final SysUserMapper users;
     private final KeyAuthenticator authenticator;
     private final QuotaAccounts quota;
+    private final ChannelRouter router;
     private final SecureRandom random = new SecureRandom();
 
     public KeyService(VirtualApiKeyMapper keys, SysUserMapper users, KeyAuthenticator authenticator,
-                      QuotaAccounts quota) {
+                      QuotaAccounts quota, ChannelRouter router) {
         this.keys = keys;
         this.users = users;
         this.authenticator = authenticator;
         this.quota = quota;
+        this.router = router;
     }
 
     @Transactional
@@ -90,6 +94,9 @@ public class KeyService {
             }
             key.status = status;
         }
+        if ("ACTIVE".equals(key.status) && !key.expiredAt(Instant.now()) && key.quotaLimitMicros > owner.quotaLimitMicros) {
+            throw new ApiException(409, "key_above_account_quota", "Reduce this API key's limit to the current account quota first");
+        }
         authenticator.invalidateOnChange(List.of(key.keyHash));
         if (input.has("quotaLimitMicros")) {
             quota.changeCap(QuotaAccounts.key(key.id), key.quotaUsedMicros, before, key.quotaLimitMicros, key.version);
@@ -100,7 +107,7 @@ public class KeyService {
         return KeyView.from(key, quota.usage(QuotaAccounts.key(id)));
     }
 
-    private static void apply(VirtualApiKey key, ObjectNode input, long userLimit) {
+    private void apply(VirtualApiKey key, ObjectNode input, long userLimit) {
         if (input.has("keyName")) {
             key.keyName = text(input.get("keyName"), "keyName").strip();
         }
@@ -108,7 +115,18 @@ public class KeyService {
             throw ApiException.invalid("Key name must be 1–80 characters");
         }
         if (input.has("allowedModels")) {
-            key.allowedModels = ModelNames.normalize(text(input.get("allowedModels"), "allowedModels"));
+            String updated = ModelNames.normalize(text(input.get("allowedModels"), "allowedModels"));
+            var added = ModelNames.parse(updated);
+            added.removeAll(ModelNames.parse(key.allowedModels));
+            if (!added.isEmpty()) {
+                var configured = router.modelDirectory().stream().map(ChannelRouter.ModelAvailability::id)
+                        .collect(Collectors.toSet());
+                added.removeAll(configured);
+                if (!added.isEmpty()) {
+                    throw new ApiException(400, "unknown_allowed_models", "Models are not configured: " + String.join(", ", added));
+                }
+            }
+            key.allowedModels = updated;
         }
         if (input.has("rpmLimit")) {
             key.rpmLimit = (int) integer(input.get("rpmLimit"), "rpmLimit", 1, 100_000);
@@ -120,7 +138,11 @@ public class KeyService {
         if (input.has("expiresAt")) {
             var expires = input.get("expiresAt");
             try {
-                key.expiresAt = expires.isNull() ? null : Instant.parse(text(expires, "expiresAt"));
+                Instant value = expires.isNull() ? null : Instant.parse(text(expires, "expiresAt"));
+                if (value != null && !value.isAfter(Instant.now())) {
+                    throw new ApiException(400, "invalid_expiration", "Expiration must be in the future");
+                }
+                key.expiresAt = value;
             } catch (DateTimeParseException error) {
                 throw ApiException.invalid("expiresAt must be an ISO-8601 instant");
             }
@@ -142,10 +164,13 @@ public class KeyService {
     }
 
     record KeyView(long id, long userId, String keyName, String keyPrefix, String allowedModels,
-                          int rpmLimit, long quotaLimitMicros, long quotaUsedMicros, String status, Instant expiresAt) {
+                   int rpmLimit, long quotaLimitMicros, long quotaUsedMicros, String status, String effectiveStatus,
+                   Instant expiresAt) {
         static KeyView from(VirtualApiKey key, Long liveUsed) {
+            String effectiveStatus = "ACTIVE".equals(key.status) && key.expiredAt(Instant.now()) ? "EXPIRED" : key.status;
             return new KeyView(key.id, key.userId, key.keyName, key.keyPrefix, key.allowedModels, key.rpmLimit,
-                    key.quotaLimitMicros, liveUsed == null ? key.quotaUsedMicros : liveUsed, key.status, key.expiresAt);
+                    key.quotaLimitMicros, liveUsed == null ? key.quotaUsedMicros : liveUsed, key.status, effectiveStatus,
+                    key.expiresAt);
         }
     }
 }

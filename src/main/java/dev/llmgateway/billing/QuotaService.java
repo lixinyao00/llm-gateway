@@ -45,7 +45,8 @@ public class QuotaService {
                     number(identity.userLimit()), number(identity.userVersion()), number(identity.keyUsed()),
                     number(identity.keyLimit()), number(identity.keyVersion()), encode(recovery), number(Instant.now().plusSeconds(300).toEpochMilli()));
             if (!Long.valueOf(1).equals(result)) {
-                throw new ApiException(429, "insufficient_quota", "User or API key quota exhausted");
+                throw new ApiException(429, "insufficient_quota", "User or API key quota cannot cover the estimated "
+                        + recovery.costMicros() + " micros. Reduce max_tokens or max_completion_tokens, or increase quota.");
             }
         } catch (DataAccessException unavailable) {
             throw ApiException.unavailable("Quota service temporarily unavailable");

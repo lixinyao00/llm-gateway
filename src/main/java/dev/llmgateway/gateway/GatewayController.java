@@ -10,8 +10,9 @@ import java.util.Map;
 import java.util.UUID;
 
 @RestController
-@RequestMapping("/v1")
+@RequestMapping(GatewayController.BASE_PATH)
 public class GatewayController {
+    public static final String BASE_PATH = "/v1";
     private final KeyAuthenticator keys;
     private final ChannelRouter router;
     private final ChatProxy proxy;

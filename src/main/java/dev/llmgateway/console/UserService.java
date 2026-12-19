@@ -17,6 +17,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 @Service
 public class UserService {
@@ -55,8 +56,15 @@ public class UserService {
             authenticator.invalidateOnChange(owned.stream().map(key -> key.keyHash).toList());
             return view(user);
         }
-        if (owned.stream().anyMatch(key -> key.quotaLimitMicros > limit)) {
-            throw new ApiException(409, "quota_conflict", "Limit is below an existing API key limit");
+        Instant now = Instant.now();
+        var blocking = owned.stream().filter(key -> "ACTIVE".equals(key.status) && !key.expiredAt(now))
+                .filter(key -> key.quotaLimitMicros > limit).map(key -> "#" + key.id).toList();
+        if (!blocking.isEmpty()) {
+            String ids = blocking.stream().limit(8).collect(Collectors.joining(", "));
+            if (blocking.size() > 8) {
+                ids += " …";
+            }
+            throw new ApiException(409, "key_limits_exceed_account", "请先降低仍生效的子 Key 配额（" + ids + "）");
         }
         quota.changeCap(QuotaAccounts.user(id), user.quotaUsedMicros, previous, limit, user.version);
         authenticator.invalidateOnChange(owned.stream().map(key -> key.keyHash).toList());

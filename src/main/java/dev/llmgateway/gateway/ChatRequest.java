@@ -7,6 +7,9 @@ import dev.llmgateway.config.ApiException;
 import java.nio.charset.StandardCharsets;
 
 public record ChatRequest(String model, boolean stream, String payload, long estimate) {
+    public static final int DEFAULT_MAX_OUTPUT_TOKENS = 1024;
+    public static final int TOKEN_PRICE_MICROS = 1;
+
     static ChatRequest from(ObjectNode input) {
         if (!input.path("model").isTextual() || !input.path("messages").isArray()
                 || input.path("messages").isEmpty()) {
@@ -22,7 +25,7 @@ public record ChatRequest(String model, boolean stream, String payload, long est
         }
         JsonNode limit = input.has("max_completion_tokens") ? input.get("max_completion_tokens") : input.get("max_tokens");
         if (limit == null) {
-            limit = input.put("max_tokens", 1024).get("max_tokens");
+            limit = input.put("max_tokens", DEFAULT_MAX_OUTPUT_TOKENS).get("max_tokens");
         }
         if (!integerWithin(limit, 1, 32768)) {
             throw ApiException.invalid("Completion token limit must be between 1 and 32768");
@@ -42,7 +45,8 @@ public record ChatRequest(String model, boolean stream, String payload, long est
         if (bytes > 1_048_576) {
             throw new ApiException(413, "request_too_large", "Chat request exceeds 1 MiB");
         }
-        return new ChatRequest(model, stream, payload, bytes + 16L + (long) limit.intValue() * n.asInt(1));
+        long estimatedTokens = bytes + 16L + (long) limit.intValue() * n.asInt(1);
+        return new ChatRequest(model, stream, payload, estimatedTokens * TOKEN_PRICE_MICROS);
     }
 
     private static boolean integerWithin(JsonNode node, int min, int max) {

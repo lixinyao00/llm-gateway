@@ -43,7 +43,7 @@ cp .env.example .env
 docker compose up --build -d --wait
 ```
 
-访问 [控制台](http://127.0.0.1:8080)。首次启动以 `ADMIN_USERNAME` 和 `ADMIN_PASSWORD` 创建管理员。管理员在「渠道与监控」添加渠道，填写渠道支持的模型名与 API Base URL，例如 `https://api.deepseek.com/v1`。用户注册后获得 `INITIAL_QUOTA_MICROS` 测试额度，在「我的 API Key」签发子 Key 并保存明文。网关使用 OpenAI 兼容协议，Ollama 的容器可达地址可使用 `http://host.docker.internal:11434/v1`。
+访问 [控制台](http://127.0.0.1:8080)。首次启动以 `ADMIN_USERNAME` 和 `ADMIN_PASSWORD` 创建管理员。管理员在「管理后台」添加渠道，填写渠道支持的模型名与上游 API Base URL，例如 `https://api.deepseek.com/v1`。用户注册后获得 `INITIAL_QUOTA_MICROS` 测试额度，在「API Key」页可复制本网关 Base URL、查询模型状态并签发子 Key。子 Key 明文只在创建时展示。网关使用 OpenAI 兼容协议，Ollama 的容器可达地址可使用 `http://host.docker.internal:11434/v1`。
 
 使用内置 Mock 时运行 `docker compose --profile bench up -d mock`，创建渠道时将 Provider 设为 `Mock`，Base URL 填 `http://mock:8090/healthy/v1`，模型名填 `mock-model`，API Key 留空。Mock 固定返回两个 Token，支持同步 JSON 和带 usage 的 SSE。
 
@@ -73,7 +73,7 @@ print(response.choices[0].message.content)
 ## 实现与取舍
 
 - **鉴权。** 控制台 JWT 使用 HS256。账号状态在拦截器内核对。子 Key 仅存 SHA-256 与展示前缀，Redis 对未命中短暂缓存。子 Key 修改、吊销或关联账号状态变更时主动失效缓存，变更期间的查询直接读库。渠道凭据使用 AES-GCM 存储，更换 `APP_JWT_SECRET` 后需要重新录入上游 Key。已有密钥的渠道更换协议、主机或端口时，须提供新密钥或显式清除旧密钥（`clearApiKey: true`）。
-- **限流与配额。** Redis ZSET 使用 Redis 服务端时钟做 60 秒滑动窗口。限流脚本异常时切换到有界进程内窗口，Redis 配额不可用时返回 503。配额同时核对用户与子 Key，MySQL 更新再次施加余额约束。下调用户额度时须先降低超过新上限的子 Key 额度。提额后的 Redis 更新即使暂时失败，新鉴权读到的数据库版本也能修正限值。
+- **限流与配额。** Redis ZSET 使用 Redis 服务端时钟做 60 秒滑动窗口。预扣被拒绝时归还本次占用的 RPM 名额；限流脚本异常时切换到有界进程内窗口。配额同时核对账号与子 Key。子 Key 创建时若留空，按当时账号总额度设定固定上限；账号提额后可手动调整子 Key。过期和已撤销的 Key 不阻塞账号降额，过期 Key 恢复使用时须符合当前账号额度。MySQL 更新再次施加余额约束。提额后的 Redis 更新即使暂时失败，新鉴权读到的数据库版本也能修正限值。
 - **计价。** 每个 prompt 或 completion Token 为 1 微元，额度与费用始终用整数表示。上游调用前以请求字节数及输出 Token 上限预扣，成功时按 usage 结算。可信内置 Mock 按固定 2 微元预扣。缺少 usage 时保留估算费用并标记审计。真实费用超出可用额度时扣除剩余可用部分并返回 429，已开始的 SSE 则发送错误数据帧。
 - **路由与连接。** 启用的渠道按模型和权重选路。上游超时、401、429 或 5xx 时尝试备用，默认连续失败三次打开本实例熔断器，30 秒后放行一个探测。遇到上游 401 且备用均无法响应时，网关返回 `502 upstream_auth_failed`。SSE 在首帧发送前可切换渠道，首帧发送后保持同一流。写入失败、Servlet 异步超时和已开启流的心跳可触发上游取消。
 - **审计。** 结算和写入 Redis 待投递事件在同一次 Lua 操作内完成。RabbitMQ 确认投递后删除 Redis 待投递事件，消费事务提交后手动 ACK。重复投递通过唯一 request_id 幂等处理。消费最多尝试三次，随后进入 `gateway.audit.dlq`。故障恢复后，运维可通过 [RabbitMQ Shovel](https://www.rabbitmq.com/docs/shovel-dynamic) 将可恢复的消息投回 `gateway.audit`，保持原 request_id 并使用发布确认。应用异常退出留下的预扣会在超时后按估算费用结算。Compose 为 Redis 启用 AOF，Redis 和 MySQL 数据卷应一起保留。
