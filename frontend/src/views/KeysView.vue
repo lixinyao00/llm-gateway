@@ -5,37 +5,59 @@
         <div>
           <h1 class="page-title">API Key</h1>
           <p class="page-sub">创建与管理访问网关的密钥、模型范围与配额。</p>
-          <div v-if="auth.user" class="small" style="margin-top: 6px">
-            <span class="muted">个人剩余额度：</span>
-            <strong>{{ fmtMicros(auth.user.remainingMicros) }}</strong>
-            <span class="muted">
-              / 总额度 {{ fmtMicros(auth.user.quotaLimitMicros) }}（已用 {{ fmtMicros(auth.user.quotaUsedMicros) }}）
-            </span>
-          </div>
         </div>
         <button class="btn btn-primary" type="button" @click="openCreate">+ 新建 API Key</button>
       </div>
 
+      <div class="stat-grid" style="margin-bottom: 18px">
+        <div class="stat stat-accent">
+          <div class="stat-label">个人剩余额度</div>
+          <div class="stat-value">{{ fmtMicros(auth.user?.remainingMicros) }}</div>
+          <div class="stat-sub">
+            总额度 {{ fmtMicros(auth.user?.quotaLimitMicros) }} · 已用 {{ fmtMicros(auth.user?.quotaUsedMicros) }}
+          </div>
+          <div class="progress-track" :title="`已使用 ${quotaUsagePercent}%`">
+            <div class="progress-fill" :style="{ width: `${quotaUsagePercent}%` }"></div>
+          </div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">有效 API Key</div>
+          <div class="stat-value">
+            {{ activeKeyCount }}<span class="muted" style="font-size: 15px; font-weight: 500"> / {{ keys.length }}</span>
+          </div>
+          <div class="stat-sub">每个子 Key 可独立设置模型范围、RPM 与额度上限</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">可用模型</div>
+          <div class="stat-value">
+            {{ availableModels.length }}<span class="muted" style="font-size: 15px; font-weight: 500"> / {{ catalogModels.length }}</span>
+          </div>
+          <div class="stat-sub">{{ pricingSummaryText }}</div>
+        </div>
+      </div>
+
       <!-- 接入信息：Base URL 与最小 curl 示例（仅占位符，不含明文 Key） -->
-      <div class="card" style="margin-bottom: 16px">
+      <div class="card" style="margin-bottom: 18px">
         <div class="card-head">
           <h2 class="card-title">接入信息</h2>
           <span class="muted small">调用需要你的 API Key 与模型 ID（Model）</span>
         </div>
-        <div class="card-body" style="display: flex; flex-direction: column; gap: 12px">
-          <div class="field">
-            <label for="gateway-base-url">Base URL</label>
-            <div class="copy-row">
-              <input id="gateway-base-url" class="input mono" type="text" readonly :value="baseUrl" />
-              <button class="btn btn-sm" type="button" @click="copyBaseUrl">{{ baseCopied ? '已复制' : '复制 Base URL' }}</button>
+        <div class="card-body" style="display: flex; flex-direction: column; gap: 16px">
+          <div class="connect-grid">
+            <div class="field">
+              <div class="field-head">
+                <label for="gateway-base-url">Base URL</label>
+                <button class="btn btn-sm" type="button" @click="copyBaseUrl">{{ baseCopied ? '已复制' : '复制 Base URL' }}</button>
+              </div>
+              <input id="gateway-base-url" class="input mono" type="text" readonly :value="baseUrl" style="background: #f8fafd" />
+              <span class="hint">在 OpenAI 兼容客户端填写以上地址。用子 Key 调用 <code>GET {{ basePath }}/models</code> 可以查询它实际可用的模型。</span>
             </div>
-            <span class="hint">在 OpenAI 兼容客户端填写以上地址。用子 Key 调用 <code>GET {{ basePath }}/models</code> 可以查询它实际可用的模型。</span>
-          </div>
-          <div class="field">
-            <label for="gateway-curl">最小 curl 示例</label>
-            <pre id="gateway-curl" class="code-box">{{ curlExample }}</pre>
-            <div class="copy-row" style="justify-content: flex-start">
-              <button class="btn btn-sm" type="button" @click="copyCurl">{{ curlCopied ? '已复制' : '复制示例' }}</button>
+            <div class="field">
+              <div class="field-head">
+                <label for="gateway-curl">最小 curl 示例</label>
+                <button class="btn btn-sm" type="button" @click="copyCurl">{{ curlCopied ? '已复制' : '复制示例' }}</button>
+              </div>
+              <pre id="gateway-curl" class="code-box">{{ curlExample }}</pre>
               <span class="hint">
                 请将 <code>{{ KEY_PLACEHOLDER }}</code> 替换为你的 API Key，将 <code>{{ MODEL_PLACEHOLDER }}</code> 替换为可用模型 ID，例如
                 <template v-if="availableModels.length">
@@ -45,15 +67,16 @@
               </span>
             </div>
           </div>
+          <div class="section-divider"></div>
           <div>
-            <div class="small muted" style="margin-bottom: 6px">模型目录与价格（元 / 百万 Token）</div>
+            <div class="small muted" style="margin-bottom: 8px; font-weight: 500">模型目录与价格（元 / 百万 Token）</div>
             <div v-if="!catalogModels.length" class="alert alert-error">
               网关尚未配置任何可用模型，请联系管理员在渠道中添加模型后再签发或调用。
             </div>
             <div v-else-if="!availableModels.length" class="alert alert-warn">
               当前所有模型均暂不可用（已禁用或上游不可用），新请求将无法成功，请等待管理员恢复渠道或模型。
             </div>
-            <div v-if="catalogModels.length" class="table-wrap" style="border: 1px solid var(--border); border-radius: 8px">
+            <div v-if="catalogModels.length" class="inner-table-wrap">
               <table class="table">
                 <thead>
                   <tr>
@@ -189,7 +212,7 @@
 
     <!-- 新建 / 编辑 -->
     <Modal v-if="showForm" :title="editing ? '编辑 API Key' : '新建 API Key'" @close="closeForm">
-      <form id="key-form" class="login-form" style="gap: 14px" @submit.prevent="save">
+      <form id="key-form" class="form-stack" @submit.prevent="save">
         <div class="field">
           <label for="key-name">名称</label>
           <input id="key-name" v-model.trim="form.keyName" class="input" type="text" placeholder="例如：生产环境" required />
@@ -397,6 +420,22 @@ const unavailableCatalogModels = computed(() =>
   catalogModels.value.filter((m) => m.status !== 'AVAILABLE'),
 )
 const createdModelView = computed(() => (created.value ? keyModelView(created.value) : null))
+const activeKeyCount = computed(() => keys.value.filter((k) => effectiveStatusOf(k) === 'ACTIVE').length)
+const quotaUsagePercent = computed(() => {
+  const limit = Number(auth.user?.quotaLimitMicros || 0)
+  const used = Number(auth.user?.quotaUsedMicros || 0)
+  if (!Number.isFinite(limit) || limit <= 0) return 0
+  return Math.min(100, Math.max(0, Math.round((used / limit) * 100)))
+})
+const pricingSummaryText = computed(() => {
+  if (!catalogModels.value.length) return '暂未配置任何模型'
+  const freeCount = catalogModels.value.filter((m) => isFreePricing(m)).length
+  const customCount = catalogModels.value.filter((m) => m.customPricing).length
+  const parts = []
+  if (customCount) parts.push(`${customCount} 个已设官方价`)
+  if (freeCount) parts.push(`${freeCount} 个免费`)
+  return parts.length ? parts.join(' · ') : '当前模型均使用默认兜底价'
+})
 
 // 当前登录用户的额度上限；管理员编辑他人 Key 时不使用该值约束
 const ownQuotaLimit = computed(() => {

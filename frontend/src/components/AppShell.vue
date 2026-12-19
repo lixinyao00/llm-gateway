@@ -31,11 +31,13 @@
       </nav>
 
       <div class="sidebar-foot">
-        <div class="user-box">
-          <div class="avatar">{{ initial }}</div>
-          <div style="min-width: 0">
-            <div class="user-name">{{ auth.user?.username || '—' }}</div>
-            <div class="user-role">{{ isAdmin ? '管理员' : '普通用户' }}</div>
+        <div class="user-card">
+          <div class="user-box">
+            <div class="avatar">{{ initial }}</div>
+            <div style="min-width: 0">
+              <div class="user-name">{{ auth.user?.username || '—' }}</div>
+              <div class="user-role">{{ isAdmin ? '管理员' : '普通用户' }}</div>
+            </div>
           </div>
         </div>
         <button class="logout-btn" type="button" @click="onLogout">退出登录</button>

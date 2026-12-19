@@ -8,7 +8,7 @@
         </div>
       </div>
 
-      <div class="tabs" style="max-width: 460px; margin-bottom: 20px">
+      <div class="tabs" style="max-width: 480px; margin-bottom: 20px">
         <button type="button" :class="{ active: tab === 'channels' }" @click="switchTab('channels')">渠道</button>
         <button type="button" :class="{ active: tab === 'pricing' }" @click="switchTab('pricing')">模型定价</button>
         <button type="button" :class="{ active: tab === 'users' }" @click="switchTab('users')">用户</button>
@@ -104,7 +104,7 @@
             <button class="btn btn-sm btn-primary" type="button" @click="openCreatePricing">+ 新增模型定价</button>
           </div>
         </div>
-        <div class="small muted" style="padding: 10px 18px 0">
+        <div class="card-note">
           按官方价格设置各模型单价（输入 / 缓存读取 / 输出，单位 <strong>¥ / 百万 Token</strong>），填 0 表示免费；未单独配置的模型沿用默认兜底价 ¥1 / 百万 Token。
         </div>
         <div class="table-wrap">
@@ -233,7 +233,7 @@
           <h2 class="card-title">渠道健康状态</h2>
           <button class="btn btn-sm" type="button" :disabled="loading" @click="loadHealth">刷新</button>
         </div>
-        <div class="small muted" style="padding: 10px 18px 0">
+        <div class="card-note">
           健康状态区分：未启用（渠道已禁用）· 正常（CLOSED）· 熔断（OPEN，暂停路由）· 半开（HALF_OPEN，放行探测请求）。
         </div>
         <div class="table-wrap">
@@ -269,7 +269,7 @@
 
     <!-- 渠道表单 -->
     <Modal v-if="showChannelForm" :title="editingChannel ? '编辑渠道' : '新建渠道'" @close="closeChannelForm">
-      <form class="login-form" style="gap: 14px" @submit.prevent="saveChannel">
+      <form class="form-stack" @submit.prevent="saveChannel">
         <div class="row-2">
           <div class="field">
             <label for="ch-name">名称</label>
@@ -341,7 +341,7 @@
 
     <!-- 模型定价表单 -->
     <Modal v-if="showPricingForm" :title="editingPricing ? `设置定价 · ${pricingForm.model}` : '新增模型定价'" @close="closePricingForm">
-      <form class="login-form" style="gap: 14px" @submit.prevent="savePricing">
+      <form class="form-stack" @submit.prevent="savePricing">
         <div class="field">
           <label for="pr-model">模型 ID</label>
           <input
@@ -408,7 +408,7 @@
 
     <!-- 配额表单 -->
     <Modal v-if="quotaUser" :title="`调整配额 · ${quotaUser.username}`" @close="quotaUser = null">
-      <form class="login-form" style="gap: 14px" @submit.prevent="saveQuota">
+      <form class="form-stack" @submit.prevent="saveQuota">
         <dl class="kv-list">
           <dt>已用额度</dt>
           <dd>{{ fmtMicros(quotaUser.quotaUsedMicros) }}</dd>

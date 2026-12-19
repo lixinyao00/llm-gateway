@@ -9,13 +9,43 @@
         <button class="btn" type="button" :disabled="loading" @click="refreshAll">刷新</button>
       </div>
 
-      <!-- 计费与口径说明 -->
-      <div class="card" style="margin-bottom: 16px">
-        <div class="card-head">
-          <h2 class="card-title">计费说明</h2>
-          <span class="muted small">额度与费用均以微元（1 元 = 1,000,000 微元）计算</span>
+      <div class="stat-grid">
+        <div class="stat stat-accent">
+          <div class="stat-label">调用次数</div>
+          <div class="stat-value">{{ fmtNumber(overview?.callCount) }}</div>
         </div>
-        <div class="card-body">
+        <div class="stat">
+          <div class="stat-label">总 Token 数</div>
+          <div class="stat-value">{{ fmtNumber(overview?.totalTokens) }}</div>
+          <div v-if="overview?.totalCachedTokens > 0" class="stat-sub">
+            含缓存读取 {{ fmtNumber(overview.totalCachedTokens) }}
+          </div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">总费用</div>
+          <div class="stat-value">{{ fmtMicros(overview?.totalCostMicros) }}</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">成功率</div>
+          <div class="stat-value">{{ fmtPercent(overview?.successRate) }}</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">平均延迟</div>
+          <div class="stat-value">{{ fmtMs(overview?.avgLatencyMs) }}</div>
+        </div>
+      </div>
+
+      <!-- 计费与口径说明（默认收起，保持首屏清爽） -->
+      <div class="card" style="margin-bottom: 18px">
+        <div class="guide-bar">
+          <div class="small" style="color: var(--text-2)">
+            <strong style="color: var(--text)">计费规则：</strong>按模型官方单价（¥ / 百万 Token，区分输入 / 缓存读取 / 输出）计费，未配置默认 {{ defaultFallbackPriceYuan }} / 1M，预扣多退少补。
+          </div>
+          <button class="btn btn-sm btn-ghost" type="button" @click="showGuide = !showGuide">
+            {{ showGuide ? '收起说明' : '展开详细规则' }}
+          </button>
+        </div>
+        <div v-if="showGuide" class="card-body" style="border-top: 1px solid var(--border); padding-top: 14px">
           <ul class="note-list">
             <li>
               <strong>按模型定价：</strong>各模型由管理员按官方价格配置输入、缓存读取与输出单价（单位 <code>¥ / 百万 Token</code>），填 0 表示免费；未单独配置的模型使用默认兜底价 {{ defaultFallbackPriceYuan }} / 百万 Token。可在「API Key → 模型目录与价格」查看各模型实时单价。
@@ -39,32 +69,6 @@
               <strong>统计范围：</strong>鉴权、参数校验、模型不可用、限流及预扣拒绝等前置失败，均在转发前返回，不产生费用或调用日志。进入转发阶段的失败会记录在日志中，成功率按已记录调用统计。
             </li>
           </ul>
-        </div>
-      </div>
-
-      <div class="stat-grid">
-        <div class="stat">
-          <div class="stat-label">调用次数</div>
-          <div class="stat-value">{{ fmtNumber(overview?.callCount) }}</div>
-        </div>
-        <div class="stat">
-          <div class="stat-label">总 Token 数</div>
-          <div class="stat-value">{{ fmtNumber(overview?.totalTokens) }}</div>
-          <div v-if="overview?.totalCachedTokens > 0" class="small muted" style="margin-top: 2px">
-            含缓存读取 {{ fmtNumber(overview.totalCachedTokens) }}
-          </div>
-        </div>
-        <div class="stat">
-          <div class="stat-label">总费用</div>
-          <div class="stat-value">{{ fmtMicros(overview?.totalCostMicros) }}</div>
-        </div>
-        <div class="stat">
-          <div class="stat-label">成功率</div>
-          <div class="stat-value">{{ fmtPercent(overview?.successRate) }}</div>
-        </div>
-        <div class="stat">
-          <div class="stat-label">平均延迟</div>
-          <div class="stat-value">{{ fmtMs(overview?.avgLatencyMs) }}</div>
         </div>
       </div>
 
@@ -104,9 +108,12 @@
                 <td class="num">{{ fmtNumber(m.completionTokens) }}</td>
                 <td class="num nowrap">
                   {{ fmtMicros(m.costMicros) }}
-                  <span v-if="overview.totalCostMicros > 0" class="muted small">
-                    ({{ fmtPercent(m.costMicros / overview.totalCostMicros) }})
-                  </span>
+                  <template v-if="overview.totalCostMicros > 0">
+                    <span class="muted small">({{ fmtPercent(m.costMicros / overview.totalCostMicros) }})</span>
+                    <span class="share-bar">
+                      <span :style="{ width: `${Math.min(100, (m.costMicros / overview.totalCostMicros) * 100)}%` }"></span>
+                    </span>
+                  </template>
                 </td>
                 <td class="num nowrap">{{ fmtMs(m.avgLatencyMs) }}</td>
               </tr>
@@ -286,6 +293,7 @@ const items = ref([])
 const total = ref(0)
 const loading = ref(false)
 const error = ref('')
+const showGuide = ref(false)
 
 const keys = ref([])
 const keysError = ref('')
