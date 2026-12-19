@@ -20,6 +20,7 @@ public class ApiCallLog {
     public Long keyId;
     public Long channelId;
     public Long promptTokens;
+    public Long cachedTokens;
     public Long completionTokens;
     public Long costMicros;
     public Long latencyMs;

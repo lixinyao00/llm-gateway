@@ -22,7 +22,10 @@ public class UsageController {
     UsageTotals overview(@RequestAttribute(ConsolePrincipal.ATTRIBUTE) ConsolePrincipal actor,
                          @RequestParam(required = false) Long userId, @RequestParam(required = false) Long keyId,
                          @RequestParam(required = false) String model) {
-        return logs.totals(actor.scope(userId), keyId, model);
+        Long owner = actor.scope(userId);
+        UsageTotals totals = logs.totals(owner, keyId, model);
+        totals.byModel = logs.byModel(owner, keyId, model);
+        return totals;
     }
 
     @GetMapping("/logs")

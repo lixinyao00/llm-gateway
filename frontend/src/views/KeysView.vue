@@ -46,17 +46,43 @@
             </div>
           </div>
           <div>
-            <div class="small muted" style="margin-bottom: 6px">当前模型目录</div>
+            <div class="small muted" style="margin-bottom: 6px">模型目录与价格（元 / 百万 Token）</div>
             <div v-if="!catalogModels.length" class="alert alert-error">
               网关尚未配置任何可用模型，请联系管理员在渠道中添加模型后再签发或调用。
             </div>
             <div v-else-if="!availableModels.length" class="alert alert-warn">
               当前所有模型均暂不可用（已禁用或上游不可用），新请求将无法成功，请等待管理员恢复渠道或模型。
             </div>
-            <div v-if="catalogModels.length" class="tag-list">
-              <span v-for="m in catalogModels" :key="m.id" class="tag" :class="{ 'tag-off': m.status !== 'AVAILABLE' }">
-                {{ m.id }} · {{ modelStatusLabel(m.status) }}
-              </span>
+            <div v-if="catalogModels.length" class="table-wrap" style="border: 1px solid var(--border); border-radius: 8px">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>模型</th>
+                    <th>状态</th>
+                    <th class="num">输入 (¥/1M)</th>
+                    <th class="num">缓存读取 (¥/1M)</th>
+                    <th class="num">输出 (¥/1M)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="m in catalogModels" :key="m.id">
+                    <td>
+                      <span class="tag" :class="{ 'tag-off': m.status !== 'AVAILABLE' }">{{ m.id }}</span>
+                      <span v-if="isFreePricing(m)" class="badge badge-success plain" style="margin-left: 4px">免费</span>
+                      <span v-else-if="!m.customPricing" class="badge badge-neutral plain" style="margin-left: 4px">默认价</span>
+                    </td>
+                    <td>
+                      <span
+                        class="badge plain"
+                        :class="m.status === 'AVAILABLE' ? 'badge-success' : m.status === 'UNAVAILABLE' ? 'badge-warn' : 'badge-neutral'"
+                      >{{ modelStatusLabel(m.status) }}</span>
+                    </td>
+                    <td class="num mono nowrap">{{ fmtPricePer1M(m.inputMicrosPerMillion) }}</td>
+                    <td class="num mono nowrap">{{ fmtPricePer1M(m.cachedInputMicrosPerMillion) }}</td>
+                    <td class="num mono nowrap">{{ fmtPricePer1M(m.outputMicrosPerMillion) }}</td>
+                  </tr>
+                </tbody>
+              </table>
             </div>
           </div>
         </div>
@@ -218,10 +244,13 @@
             <span class="hint">{{ editing ? '留空将还原为默认 60 RPM。' : '留空使用服务端默认 60 RPM。' }}</span>
           </div>
           <div class="field">
-            <label for="key-quota">额度上限（micros）</label>
-            <input id="key-quota" v-model="form.quotaLimitMicros" class="input" type="number" min="0" step="1" :placeholder="quotaPlaceholder" />
-            <span class="hint" v-if="form.quotaLimitMicros !== '' && !quotaFormatInvalid">
-              ≈ {{ fmtMicros(form.quotaLimitMicros) }}
+            <label for="key-quota">额度上限（元，¥）</label>
+            <input id="key-quota" v-model.trim="form.quotaLimitYuan" class="input mono" type="text" inputmode="decimal" :placeholder="quotaPlaceholder" />
+            <span class="hint" v-if="form.quotaLimitYuan !== '' && !quotaFormatInvalid">
+              = {{ fmtMicros(quotaParsedMicros) }}
+            </span>
+            <span class="hint" v-else-if="form.quotaLimitYuan !== '' && quotaFormatInvalid" style="color: var(--danger)">
+              请输入 0–1,000,000 之间的数字（最多 6 位小数）。
             </span>
             <span class="hint">
               <template v-if="ownQuotaLimit != null">
@@ -313,12 +342,16 @@ import { keysApi } from '../api'
 import { auth, isAdmin, fetchMe } from '../stores/auth'
 import {
   fmtMicros,
+  fmtPricePer1M,
   fmtTime,
   hasChineseComma,
+  isFreePricing,
   isoToLocalInput,
   localInputToIso,
-  parseModels,
+  microsToYuanInput,
   parseModelList,
+  parseModels,
+  yuanInputToMicros,
 } from '../utils/format'
 import {
   KEY_PLACEHOLDER,
@@ -344,7 +377,7 @@ const editing = ref(null)
 const showForm = ref(false)
 const saving = ref(false)
 const formError = ref('')
-const form = reactive({ keyName: '', allowedModels: '', rpmLimit: '', quotaLimitMicros: '', expiresAt: '' })
+const form = reactive({ keyName: '', allowedModels: '', rpmLimit: '', quotaLimitYuan: '', expiresAt: '' })
 // 打开编辑时的原始值，用于保留未修改字段（尤其是已过期 Key 的过期时间与已有模型授权）
 const original = reactive({ allowedModels: '', expiresAt: '', expiresLocal: '', quotaLimitMicros: null, rpmLimit: DEFAULT_RPM, keyName: '' })
 
@@ -374,13 +407,15 @@ const ownQuotaLimit = computed(() => {
 })
 
 const quotaPlaceholder = computed(() =>
-  ownQuotaLimit.value != null ? `当前账号总额度 ${ownQuotaLimit.value}` : '按所属账号总额度',
+  ownQuotaLimit.value != null ? `当前账号总额度 ${microsToYuanInput(ownQuotaLimit.value)} 元` : '按所属账号总额度',
 )
 
+const quotaParsedMicros = computed(() => yuanInputToMicros(form.quotaLimitYuan))
+
 const quotaFormatInvalid = computed(() => {
-  const text = String(form.quotaLimitMicros ?? '').trim()
+  const text = String(form.quotaLimitYuan ?? '').trim()
   if (text === '') return true
-  return !/^\d+$/.test(text)
+  return quotaParsedMicros.value === null
 })
 
 const selectedModels = computed(() => parseModelList(form.allowedModels))
@@ -474,7 +509,7 @@ function resetForm() {
   form.keyName = ''
   form.allowedModels = ''
   form.rpmLimit = ''
-  form.quotaLimitMicros = ''
+  form.quotaLimitYuan = ''
   form.expiresAt = ''
   formError.value = ''
   original.allowedModels = ''
@@ -499,7 +534,7 @@ function openEdit(k) {
   form.keyName = k.keyName || ''
   form.allowedModels = k.allowedModels || ''
   form.rpmLimit = k.rpmLimit ?? ''
-  form.quotaLimitMicros = k.quotaLimitMicros ?? ''
+  form.quotaLimitYuan = microsToYuanInput(k.quotaLimitMicros)
   form.expiresAt = isoToLocalInput(k.expiresAt)
   original.allowedModels = k.allowedModels || ''
   original.expiresAt = k.expiresAt || ''
@@ -557,17 +592,14 @@ async function save() {
       return
     }
   }
-  const quotaText = String(form.quotaLimitMicros ?? '').trim()
+  const quotaText = String(form.quotaLimitYuan ?? '').trim()
+  const parsedQuota = quotaText === '' ? null : yuanInputToMicros(quotaText)
   if (quotaText !== '') {
-    if (!/^\d+$/.test(quotaText)) {
-      formError.value = '额度上限需为不小于 0 的整数（micros），或留空按当前账号总额度设置'
+    if (parsedQuota === null) {
+      formError.value = '额度上限需为 0–1,000,000 之间的数字（元，最多 6 位小数），或留空按当前账号总额度设置'
       return
     }
-    const quota = Number(quotaText)
-    if (!Number.isSafeInteger(quota) || quota < 0) {
-      formError.value = '额度上限需为不小于 0 的整数（micros），或留空按当前账号总额度设置'
-      return
-    }
+    const quota = parsedQuota
     const quotaUnchanged =
       editing.value != null &&
       editing.value.quotaLimitMicros != null &&
@@ -603,8 +635,8 @@ async function save() {
       if (quotaText === '') {
         // 留空：按当前账号总额度设定固定上限（后端将 null 解析为所属用户总额度）
         if (orig.quotaLimitMicros != null) patch.quotaLimitMicros = null
-      } else if (Number(quotaText) !== Number(orig.quotaLimitMicros)) {
-        patch.quotaLimitMicros = Number(quotaText)
+      } else if (parsedQuota !== Number(orig.quotaLimitMicros)) {
+        patch.quotaLimitMicros = parsedQuota
       }
       if (expiryTouched.value) {
         const nextExpires = localInputToIso(form.expiresAt)
@@ -616,7 +648,7 @@ async function save() {
       const payload = {
         keyName: form.keyName,
         allowedModels: normalizedModels,
-        quotaLimitMicros: quotaText === '' ? null : Number(quotaText),
+        quotaLimitMicros: quotaText === '' ? null : parsedQuota,
         expiresAt: form.expiresAt ? localInputToIso(form.expiresAt) : null,
       }
       // 新建时 RPM 留空不发送，使用服务端默认 60

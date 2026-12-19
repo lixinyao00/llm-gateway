@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.llmgateway.auth.KeyIdentity;
 import dev.llmgateway.billing.AuditEvent;
 import dev.llmgateway.billing.AuditRelay;
+import dev.llmgateway.billing.ModelPricingService;
 import dev.llmgateway.billing.QuotaService;
 import dev.llmgateway.config.ApiErrors;
 import dev.llmgateway.config.ApiException;
@@ -50,6 +51,7 @@ public class ChatProxy {
     private final ChannelSecrets secrets;
     private final SlidingWindowLimiter limiter;
     private final QuotaService quota;
+    private final ModelPricingService pricing;
     private final AuditRelay audit;
     private final OkHttpClient http;
     private final ObjectMapper json;
@@ -57,12 +59,13 @@ public class ChatProxy {
     private final ThreadPoolTaskScheduler heartbeats;
 
     public ChatProxy(ChannelRouter router, ChannelSecrets secrets, SlidingWindowLimiter limiter,
-                     QuotaService quota, AuditRelay audit, OkHttpClient http, ObjectMapper json,
+                     QuotaService quota, ModelPricingService pricing, AuditRelay audit, OkHttpClient http, ObjectMapper json,
                      ThreadPoolTaskExecutor io, @Qualifier("streamHeartbeats") ThreadPoolTaskScheduler heartbeats) {
         this.router = router;
         this.secrets = secrets;
         this.limiter = limiter;
         this.quota = quota;
+        this.pricing = pricing;
         this.audit = audit;
         this.http = http;
         this.json = json;
@@ -87,7 +90,11 @@ public class ChatProxy {
             throw new ApiException(429, "rate_limit_exceeded", "API key RPM limit exceeded");
         }
         boolean mock = available.stream().allMatch(channel -> "mock".equalsIgnoreCase(channel.provider));
-        Session session = new Session(key, chat, requestId, mock ? 2L * ChatRequest.TOKEN_PRICE_MICROS : chat.estimate());
+        ModelPricingService.PriceRate rate = pricing.rateFor(chat.model());
+        long reserved = mock
+                ? rate.costMicros(1L, 0L, 1L)
+                : rate.estimateReserveMicros(chat.estimatedPromptTokens(), chat.estimatedCompletionTokens());
+        Session session = new Session(key, chat, requestId, rate, reserved);
         try {
             quota.reserve(key, session.event(504, session.reserved, ApiCallLog.RECOVERED_RESERVATION));
         } catch (ApiException rejected) {
@@ -109,6 +116,7 @@ public class ChatProxy {
         private final KeyIdentity key;
         private final ChatRequest chat;
         private final String id;
+        private final ModelPricingService.PriceRate rate;
         private final long reserved;
         private final long started = System.nanoTime();
         private final DeferredResult<Object> result =
@@ -120,12 +128,15 @@ public class ChatProxy {
         private Long channelId;
         private boolean consumed;
         private long promptTokens = -1;
+        private long cachedTokens;
         private long completionTokens;
 
-        private Session(KeyIdentity key, ChatRequest chat, String id, long reserved) {
+        private Session(KeyIdentity key, ChatRequest chat, String id,
+                        ModelPricingService.PriceRate rate, long reserved) {
             this.key = key;
             this.chat = chat;
             this.id = id;
+            this.rate = rate;
             this.reserved = reserved;
         }
 
@@ -299,6 +310,7 @@ public class ChatProxy {
             if (hasUsage) {
                 promptTokens = prompt.longValue();
                 completionTokens = completion.longValue();
+                cachedTokens = extractCachedTokens(usage, promptTokens);
             }
         }
 
@@ -359,7 +371,8 @@ public class ChatProxy {
                 heartbeat.cancel(false);
             }
             boolean estimated = promptTokens < 0 && consumed;
-            long expected = promptTokens >= 0 ? (promptTokens + completionTokens) * ChatRequest.TOKEN_PRICE_MICROS
+            long expected = promptTokens >= 0
+                    ? rate.costMicros(promptTokens, cachedTokens, completionTokens)
                     : estimated ? reserved : 0;
             try {
                 String detail = cancelled ? "Client disconnected or timed out" : error != null ? error.getMessage() : null;
@@ -395,9 +408,21 @@ public class ChatProxy {
 
         private AuditEvent event(int status, long cost, String error) {
             return new AuditEvent(id, key.userId(), key.keyId(), channelId, chat.model(),
-                    Math.max(0, promptTokens), completionTokens, cost,
+                    Math.max(0, promptTokens), promptTokens >= 0 ? cachedTokens : 0L, completionTokens, cost,
                     Duration.ofNanos(System.nanoTime() - started).toMillis(), status, chat.stream(), error, Instant.now());
         }
+    }
+
+    private static long extractCachedTokens(JsonNode usage, long promptTokens) {
+        JsonNode detailsCached = usage.path("prompt_tokens_details").path("cached_tokens");
+        if (validTokens(detailsCached)) {
+            return Math.min(detailsCached.longValue(), promptTokens);
+        }
+        JsonNode deepseekCached = usage.path("prompt_cache_hit_tokens");
+        if (validTokens(deepseekCached)) {
+            return Math.min(deepseekCached.longValue(), promptTokens);
+        }
+        return 0L;
     }
 
     private static boolean validTokens(JsonNode tokens) {

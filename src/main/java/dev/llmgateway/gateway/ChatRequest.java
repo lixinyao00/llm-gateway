@@ -6,7 +6,8 @@ import dev.llmgateway.config.ApiException;
 
 import java.nio.charset.StandardCharsets;
 
-public record ChatRequest(String model, boolean stream, String payload, long estimate) {
+public record ChatRequest(String model, boolean stream, String payload,
+                          long estimatedPromptTokens, long estimatedCompletionTokens) {
     public static final int DEFAULT_MAX_OUTPUT_TOKENS = 1024;
     public static final int TOKEN_PRICE_MICROS = 1;
 
@@ -45,8 +46,9 @@ public record ChatRequest(String model, boolean stream, String payload, long est
         if (bytes > 1_048_576) {
             throw new ApiException(413, "request_too_large", "Chat request exceeds 1 MiB");
         }
-        long estimatedTokens = bytes + 16L + (long) limit.intValue() * n.asInt(1);
-        return new ChatRequest(model, stream, payload, estimatedTokens * TOKEN_PRICE_MICROS);
+        long estimatedPromptTokens = bytes + 16L;
+        long estimatedCompletionTokens = (long) limit.intValue() * n.asInt(1);
+        return new ChatRequest(model, stream, payload, estimatedPromptTokens, estimatedCompletionTokens);
     }
 
     private static boolean integerWithin(JsonNode node, int min, int max) {

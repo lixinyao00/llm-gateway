@@ -32,4 +32,7 @@ export const adminApi = {
     api.put(`/api/admin/users/${id}/quota`, { quotaLimitMicros }),
   setUserStatus: (id, status) => api.put(`/api/admin/users/${id}/status`, { status }),
   health: () => api.get('/api/admin/health/channels'),
+  pricing: () => api.get('/api/admin/pricing'),
+  savePricing: (payload) => api.put('/api/admin/pricing', payload),
+  deletePricing: (model) => api.del('/api/admin/pricing', { model }),
 }

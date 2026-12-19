@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.llmgateway.auth.KeyIdentity;
 import dev.llmgateway.billing.AuditEvent;
 import dev.llmgateway.billing.AuditRelay;
+import dev.llmgateway.billing.ModelPricingService;
 import dev.llmgateway.billing.QuotaService;
 import dev.llmgateway.config.ApiException;
 import dev.llmgateway.model.UpstreamChannel;
@@ -41,10 +42,10 @@ class SseFailoverTest {
         var limiter = mock(SlidingWindowLimiter.class);
         var quota = mock(QuotaService.class);
         var audit = mock(AuditRelay.class);
-        var proxy = new ChatProxy(router, mock(ChannelSecrets.class), limiter, quota, audit, new OkHttpClient(),
+        var proxy = new ChatProxy(router, mock(ChannelSecrets.class), limiter, quota, defaultPricing(), audit, new OkHttpClient(),
                 new ObjectMapper(), immediateExecutor(), mock(ThreadPoolTaskScheduler.class));
         var key = new KeyIdentity(2, 1, "mock", 1, 500, 0, 1, 500, 0, 1, null);
-        var request = new ChatRequest("mock", false, "{}", 1024);
+        var request = new ChatRequest("mock", false, "{}", 1000, 24);
         when(router.candidates("mock")).thenReturn(List.of(model));
         assertThatThrownBy(() -> proxy.forward(key, request, "no-route")).isInstanceOfSatisfying(ApiException.class,
                 error -> assertThat(error.code).isEqualTo("model_temporarily_unavailable"));
@@ -90,7 +91,7 @@ class SseFailoverTest {
         var audit = mock(AuditRelay.class);
         when(audit.settle(any())).thenAnswer(call -> call.<AuditEvent>getArgument(0).costMicros());
         var proxy = new ChatProxy(router, mock(ChannelSecrets.class), limiter, mock(QuotaService.class),
-                audit, http, json, immediateExecutor(), mock(ThreadPoolTaskScheduler.class));
+                defaultPricing(), audit, http, json, immediateExecutor(), mock(ThreadPoolTaskScheduler.class));
         var input = (ObjectNode) json.readTree("""
                 {"model":"mock","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}
                 """);
@@ -142,7 +143,7 @@ class SseFailoverTest {
         var audit = mock(AuditRelay.class);
         when(audit.settle(any())).thenAnswer(call -> call.<AuditEvent>getArgument(0).costMicros());
         var proxy = new ChatProxy(router, mock(ChannelSecrets.class), limiter, mock(QuotaService.class),
-                audit, http, json, immediateExecutor(), mock(ThreadPoolTaskScheduler.class));
+                defaultPricing(), audit, http, json, immediateExecutor(), mock(ThreadPoolTaskScheduler.class));
 
         var key = new KeyIdentity(2, 1, "mock", 60, 100, 0, 1, 100, 0, 1, null);
         var input = (ObjectNode) json.readTree("""
@@ -158,6 +159,104 @@ class SseFailoverTest {
         assertThat(captured.getValue().channelId()).isEqualTo(2);
         assertThat(captured.getValue().costMicros()).isEqualTo(5);
         assertThat(captured.getValue().httpStatus()).isEqualTo(200);
+    }
+
+    @Test
+    void perModelPricingBillsCachedTokensAndFreeModelsAccurately() throws Exception {
+        var json = new ObjectMapper();
+        var primary = channel(1, "primary");
+        var breaker = new CircuitBreaker(3, Duration.ofSeconds(30), System::nanoTime);
+        var router = mock(ChannelRouter.class);
+        when(router.candidates(anyString())).thenReturn(List.of(primary));
+        when(router.canRoute(primary)).thenReturn(true);
+        when(router.next(any())).thenAnswer(call -> new ChannelRouter.Attempt(primary, breaker, breaker.acquire()));
+
+        var pricing = mock(ModelPricingService.class);
+        var rate = new ModelPricingService.PriceRate(2_000_000L, 200_000L, 8_000_000L, true, null);
+        var free = new ModelPricingService.PriceRate(0L, 0L, 0L, true, null);
+        when(pricing.rateFor("deepseek-chat")).thenReturn(rate);
+        when(pricing.rateFor("ollama-free")).thenReturn(free);
+
+        // Ceiling for fractional cost: 1 cached token at ¥0.2 / 1M -> 1 micro (never 0)
+        assertThat(rate.costMicros(1, 1, 0)).isEqualTo(1L);
+
+        // 1) Sync OpenAI prompt_tokens_details.cached_tokens: (200*2M + 800*0.2M + 500*8M) / 1M = 4560 micros
+        var syncHttp = new OkHttpClient.Builder().addInterceptor(chain -> {
+            String body = """
+                    {"choices":[{"message":{"content":"ok"}}],
+                     "usage":{"prompt_tokens":1000,"completion_tokens":500,
+                              "prompt_tokens_details":{"cached_tokens":800}}}
+                    """;
+            return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(200).message("OK").body(ResponseBody.create(body, MediaType.get("application/json"))).build();
+        }).build();
+        var limiter = mock(SlidingWindowLimiter.class);
+        when(limiter.allow(anyLong(), anyInt(), anyString())).thenReturn(true);
+        var audit = mock(AuditRelay.class);
+        when(audit.settle(any())).thenAnswer(call -> call.<AuditEvent>getArgument(0).costMicros());
+        var syncProxy = new ChatProxy(router, mock(ChannelSecrets.class), limiter, mock(QuotaService.class),
+                pricing, audit, syncHttp, json, immediateExecutor(), mock(ThreadPoolTaskScheduler.class));
+        var key = new KeyIdentity(2, 1, "", 60, 100_000, 0, 1, 100_000, 0, 1, null);
+        var syncInput = (ObjectNode) json.readTree("""
+                {"model":"deepseek-chat","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}
+                """);
+        syncProxy.forward(key, ChatRequest.from(syncInput), "req-sync").getResult();
+        var syncCaptor = ArgumentCaptor.forClass(AuditEvent.class);
+        verify(audit).settle(syncCaptor.capture());
+        assertThat(syncCaptor.getValue().promptTokens()).isEqualTo(1000);
+        assertThat(syncCaptor.getValue().cachedTokens()).isEqualTo(800);
+        assertThat(syncCaptor.getValue().completionTokens()).isEqualTo(500);
+        assertThat(syncCaptor.getValue().costMicros()).isEqualTo(4560);
+
+        // 2) SSE DeepSeek prompt_cache_hit_tokens: (400*2M + 600*0.2M + 250*8M) / 1M = 2920 micros
+        var sseHttp = new OkHttpClient.Builder().addInterceptor(chain -> {
+            String frames = """
+                    data: {"choices":[{"delta":{"content":"hi"}}]}
+
+                    data: {"choices":[],"usage":{"prompt_tokens":1000,"prompt_cache_hit_tokens":600,"completion_tokens":250}}
+
+                    data: [DONE]
+
+                    """;
+            return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(200).message("OK").header("Content-Type", "text/event-stream")
+                    .body(ResponseBody.create(frames, MediaType.get("text/event-stream"))).build();
+        }).build();
+        var sseAudit = mock(AuditRelay.class);
+        when(sseAudit.settle(any())).thenAnswer(call -> call.<AuditEvent>getArgument(0).costMicros());
+        var sseProxy = new ChatProxy(router, mock(ChannelSecrets.class), limiter, mock(QuotaService.class),
+                pricing, sseAudit, sseHttp, json, immediateExecutor(), mock(ThreadPoolTaskScheduler.class));
+        var sseInput = (ObjectNode) json.readTree("""
+                {"model":"deepseek-chat","stream":true,"max_tokens":100,"messages":[{"role":"user","content":"hi"}]}
+                """);
+        sseProxy.forward(key, ChatRequest.from(sseInput), "req-sse").getResult();
+        var sseCaptor = ArgumentCaptor.forClass(AuditEvent.class);
+        verify(sseAudit).settle(sseCaptor.capture());
+        assertThat(sseCaptor.getValue().cachedTokens()).isEqualTo(600);
+        assertThat(sseCaptor.getValue().costMicros()).isEqualTo(2920);
+
+        // 3) Free model reserves 0 and bills 0
+        var freeQuota = mock(QuotaService.class);
+        var freeAudit = mock(AuditRelay.class);
+        when(freeAudit.settle(any())).thenAnswer(call -> call.<AuditEvent>getArgument(0).costMicros());
+        var freeProxy = new ChatProxy(router, mock(ChannelSecrets.class), limiter, freeQuota,
+                pricing, freeAudit, syncHttp, json, immediateExecutor(), mock(ThreadPoolTaskScheduler.class));
+        var freeInput = (ObjectNode) json.readTree("""
+                {"model":"ollama-free","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}
+                """);
+        freeProxy.forward(key, ChatRequest.from(freeInput), "req-free").getResult();
+        var reserveCaptor = ArgumentCaptor.forClass(AuditEvent.class);
+        verify(freeQuota).reserve(eq(key), reserveCaptor.capture());
+        assertThat(reserveCaptor.getValue().costMicros()).isZero();
+        var freeCaptor = ArgumentCaptor.forClass(AuditEvent.class);
+        verify(freeAudit).settle(freeCaptor.capture());
+        assertThat(freeCaptor.getValue().costMicros()).isZero();
+    }
+
+    private static ModelPricingService defaultPricing() {
+        var pricing = mock(ModelPricingService.class);
+        when(pricing.rateFor(anyString())).thenReturn(ModelPricingService.DEFAULT_RATE);
+        return pricing;
     }
 
     private static ThreadPoolTaskExecutor immediateExecutor() {

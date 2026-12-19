@@ -111,6 +111,55 @@ export function utf8ByteLength(text) {
   return unescape(encodeURIComponent(String(text || ''))).length
 }
 
+export const MAX_QUOTA_MICROS = 1_000_000_000_000
+const MAX_QUOTA_BIGINT = BigInt(MAX_QUOTA_MICROS)
+
+// 精确十进制字符串 → 非负整数微元（避免浮点 * 1_000_000 精度误差）
+export function yuanInputToMicros(raw) {
+  const text = String(raw ?? '').trim()
+  if (!/^\d+(?:\.\d{1,6})?$/.test(text)) return null
+  const [whole, frac = ''] = text.split('.')
+  const micros = BigInt(whole) * 1_000_000n + BigInt(frac.padEnd(6, '0'))
+  if (micros < 0n || micros > MAX_QUOTA_BIGINT) return null
+  return Number(micros)
+}
+
+// 精确十进制字符串 → 有符号整数微元（支持 +/- 追加或扣减）
+export function signedYuanInputToMicros(raw) {
+  const text = String(raw ?? '').trim()
+  if (!/^[+-]?\d+(?:\.\d{1,6})?$/.test(text)) return null
+  const negative = text.startsWith('-')
+  const magnitude = yuanInputToMicros(text.replace(/^[+-]/, ''))
+  if (magnitude === null) return null
+  if (magnitude === 0) return 0
+  return negative ? -magnitude : magnitude
+}
+
+// 整数微元 → 紧凑十进制元字符串（如 2_000_000 → "2"，200_000 → "0.2"）
+export function microsToYuanInput(v) {
+  if (v === null || v === undefined || v === '') return ''
+  const n = Number(v)
+  if (!Number.isFinite(n)) return ''
+  const micros = Math.round(n)
+  const sign = micros < 0 ? '-' : ''
+  const abs = Math.abs(micros)
+  const yuan = Math.floor(abs / 1_000_000)
+  const frac = String(abs % 1_000_000).padStart(6, '0').replace(/0+$/, '')
+  return frac ? `${sign}${yuan}.${frac}` : `${sign}${yuan}`
+}
+
+export function fmtPricePer1M(v) {
+  const text = microsToYuanInput(v)
+  return text === '' ? '—' : `¥${text}`
+}
+
+export function isFreePricing(m) {
+  return !!m
+    && Number(m.inputMicrosPerMillion) === 0
+    && Number(m.cachedInputMicrosPerMillion) === 0
+    && Number(m.outputMicrosPerMillion) === 0
+}
+
 // 日志中的 Token：缺失显示 —，真实 0 保留为 0
 export function fmtTokens(v) {
   if (v === null || v === undefined || v === '') return '—'

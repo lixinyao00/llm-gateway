@@ -299,7 +299,7 @@ class ConsoleAndAuditTest {
         var outsider = newUser();
         long keyId = issue(owner.token).get("id").asLong();
         String requestId = UUID.randomUUID().toString();
-        var event = new AuditEvent(requestId, owner.id, keyId, null, "mock", 4, 6, 10,
+        var event = new AuditEvent(requestId, owner.id, keyId, null, "mock", 4, 0, 6, 10,
                 15, 200, false, null, Instant.now());
         Channel delivery = mock(Channel.class);
         var props = new MessageProperties();
@@ -316,12 +316,123 @@ class ConsoleAndAuditTest {
                 .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(0));
 
         var oversized = new AuditEvent(UUID.randomUUID().toString(), owner.id, keyId, null,
-                "mock", 400, 600, 1000, 10, 200, false, null, Instant.now());
+                "mock", 400, 0, 600, 1000, 10, 200, false, null, Instant.now());
         assertThatThrownBy(() -> consumer.receive(new Message(json.writeValueAsBytes(oversized), props), delivery))
                 .isInstanceOf(IllegalStateException.class);
         verifyNoMoreInteractions(delivery);
         assertThat(users.selectById(owner.id).quotaUsedMicros).isEqualTo(10);
         assertThat(logs.totals(owner.id, keyId, null).callCount).isEqualTo(1);
+    }
+
+    @Test
+    void adminManagesModelPricingAndPerModelUsageBreakdown() throws Exception {
+        String admin = login("admin");
+        var user = newUser();
+        var other = newUser();
+        String slashed = "deepseek-ai/deepseek-v3:pro";
+        String freeModel = "ollama/qwen:0";
+        channel(admin, slashed + "," + freeModel, "ENABLED");
+
+        // Regular user cannot manage model pricing
+        mvc.perform(bearer(get("/api/admin/pricing"), user.token)).andExpect(status().isForbidden());
+        mvc.perform(body(bearer(put("/api/admin/pricing"), user.token), Map.of(
+                "model", slashed,
+                "inputMicrosPerMillion", 2_000_000L,
+                "cachedInputMicrosPerMillion", 200_000L,
+                "outputMicrosPerMillion", 8_000_000L))).andExpect(status().isForbidden());
+        mvc.perform(bearer(delete("/api/admin/pricing").param("model", slashed), user.token))
+                .andExpect(status().isForbidden());
+
+        // Reject negative / oversized prices
+        mvc.perform(body(bearer(put("/api/admin/pricing"), admin), Map.of(
+                "model", slashed,
+                "inputMicrosPerMillion", -1L,
+                "cachedInputMicrosPerMillion", 0L,
+                "outputMicrosPerMillion", 10L))).andExpect(status().isBadRequest());
+        mvc.perform(body(bearer(put("/api/admin/pricing"), admin), Map.of(
+                "model", slashed,
+                "inputMicrosPerMillion", 1_000_000_000_001L,
+                "cachedInputMicrosPerMillion", 0L,
+                "outputMicrosPerMillion", 10L))).andExpect(status().isBadRequest());
+
+        // Initial catalog lists default pricing
+        var initial = call(bearer(get("/api/admin/pricing"), admin), 200);
+        JsonNode initialSlashed = null;
+        for (var item : initial) {
+            if (slashed.equals(item.path("model").asText())) initialSlashed = item;
+        }
+        assertThat(initialSlashed).isNotNull();
+        assertThat(initialSlashed.path("custom").asBoolean()).isFalse();
+        assertThat(initialSlashed.path("inCatalog").asBoolean()).isTrue();
+        assertThat(initialSlashed.path("inputMicrosPerMillion").asLong()).isEqualTo(1_000_000L);
+
+        // Save custom rates (model with / and :) and free model
+        call(body(bearer(put("/api/admin/pricing"), admin), Map.of(
+                "model", slashed,
+                "inputMicrosPerMillion", 2_000_000L,
+                "cachedInputMicrosPerMillion", 200_000L,
+                "outputMicrosPerMillion", 8_000_000L)), 200);
+        call(body(bearer(put("/api/admin/pricing"), admin), Map.of(
+                "model", freeModel,
+                "inputMicrosPerMillion", 0L,
+                "cachedInputMicrosPerMillion", 0L,
+                "outputMicrosPerMillion", 0L)), 200);
+
+        // Ordinary user sees transparent per-model pricing without leaking upstream credentials or URLs
+        var me = call(bearer(get("/api/auth/me"), user.token), 200);
+        assertThat(me.toString()).doesNotContain("mock.test", "apiKey");
+        JsonNode userSlashed = null;
+        JsonNode userFree = null;
+        for (var m : me.path("gateway").path("models")) {
+            if (slashed.equals(m.path("id").asText())) userSlashed = m;
+            if (freeModel.equals(m.path("id").asText())) userFree = m;
+        }
+        assertThat(userSlashed).isNotNull();
+        assertThat(userSlashed.path("customPricing").asBoolean()).isTrue();
+        assertThat(userSlashed.path("inputMicrosPerMillion").asLong()).isEqualTo(2_000_000L);
+        assertThat(userSlashed.path("cachedInputMicrosPerMillion").asLong()).isEqualTo(200_000L);
+        assertThat(userSlashed.path("outputMicrosPerMillion").asLong()).isEqualTo(8_000_000L);
+        assertThat(userFree).isNotNull();
+        assertThat(userFree.path("outputMicrosPerMillion").asLong()).isZero();
+
+        // Persist audit logs with cached_tokens and verify per-model breakdown & user isolation
+        long userKey = issue(user.token).get("id").asLong();
+        long otherKey = issue(other.token).get("id").asLong();
+        Channel delivery = mock(Channel.class);
+        var props = new MessageProperties();
+        props.setDeliveryTag(1);
+        consumer.receive(new Message(json.writeValueAsBytes(new AuditEvent(
+                UUID.randomUUID().toString(), user.id, userKey, null, slashed,
+                100, 60, 20, 4, 30, 200, false, null, Instant.now())), props), delivery);
+        consumer.receive(new Message(json.writeValueAsBytes(new AuditEvent(
+                UUID.randomUUID().toString(), user.id, userKey, null, freeModel,
+                50, 10, 25, 0, 12, 200, true, null, Instant.now())), props), delivery);
+        consumer.receive(new Message(json.writeValueAsBytes(new AuditEvent(
+                UUID.randomUUID().toString(), other.id, otherKey, null, slashed,
+                999, 500, 100, 9, 40, 200, false, null, Instant.now())), props), delivery);
+
+        var overview = call(bearer(get("/api/stats/overview"), user.token), 200);
+        assertThat(overview.path("callCount").asLong()).isEqualTo(2);
+        assertThat(overview.path("totalCachedTokens").asLong()).isEqualTo(70);
+        assertThat(overview.path("totalCostMicros").asLong()).isEqualTo(4);
+        assertThat(overview.path("byModel")).hasSize(2);
+        assertThat(overview.path("byModel").get(0).path("model").asText()).isEqualTo(slashed);
+        assertThat(overview.path("byModel").get(0).path("cachedTokens").asLong()).isEqualTo(60);
+        assertThat(overview.path("byModel").get(0).path("costMicros").asLong()).isEqualTo(4);
+        assertThat(overview.path("byModel").get(1).path("model").asText()).isEqualTo(freeModel);
+        assertThat(overview.path("byModel").get(1).path("cachedTokens").asLong()).isEqualTo(10);
+        assertThat(overview.path("byModel").get(1).path("costMicros").asLong()).isZero();
+
+        // Delete custom pricing using query parameter (supports / and :)
+        mvc.perform(bearer(delete("/api/admin/pricing").param("model", slashed), admin))
+                .andExpect(status().isNoContent());
+        var afterDelete = call(bearer(get("/api/admin/pricing"), admin), 200);
+        for (var item : afterDelete) {
+            if (slashed.equals(item.path("model").asText())) {
+                assertThat(item.path("custom").asBoolean()).isFalse();
+                assertThat(item.path("inputMicrosPerMillion").asLong()).isEqualTo(1_000_000L);
+            }
+        }
     }
 
     private User newUser() throws Exception {

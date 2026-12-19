@@ -10,6 +10,9 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import javax.sql.DataSource;
+import java.sql.SQLException;
+
 @Service
 public class AuditStore {
     private final ApiCallLogMapper logs;
@@ -17,11 +20,25 @@ public class AuditStore {
     private final VirtualApiKeyMapper keys;
     private final QuotaLedgerMapper ledger;
 
-    public AuditStore(ApiCallLogMapper logs, SysUserMapper users, VirtualApiKeyMapper keys, QuotaLedgerMapper ledger) {
+    public AuditStore(ApiCallLogMapper logs, SysUserMapper users, VirtualApiKeyMapper keys,
+                      QuotaLedgerMapper ledger, DataSource dataSource) {
         this.logs = logs;
         this.users = users;
         this.keys = keys;
         this.ledger = ledger;
+        ensureCachedTokensColumn(dataSource);
+    }
+
+    private static void ensureCachedTokensColumn(DataSource dataSource) {
+        try (var conn = dataSource.getConnection(); var stmt = conn.createStatement()) {
+            try {
+                stmt.executeQuery("SELECT cached_tokens FROM api_call_log WHERE 1 = 0").close();
+            } catch (SQLException missing) {
+                stmt.execute("ALTER TABLE api_call_log ADD COLUMN cached_tokens BIGINT NOT NULL DEFAULT 0");
+            }
+        } catch (SQLException error) {
+            throw new IllegalStateException("Failed to verify api_call_log.cached_tokens column", error);
+        }
     }
 
     @Transactional
@@ -36,6 +53,7 @@ public class AuditStore {
         log.channelId = event.channelId();
         log.model = event.model();
         log.promptTokens = event.promptTokens();
+        log.cachedTokens = event.cachedTokens();
         log.completionTokens = event.completionTokens();
         log.costMicros = event.costMicros();
         log.latencyMs = event.latencyMs();

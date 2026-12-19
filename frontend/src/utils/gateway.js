@@ -30,6 +30,14 @@ export function gatewayDefaultMaxOutputTokens(user) {
   return Number.isFinite(n) && n > 0 ? Math.round(n) : FALLBACK_MAX_OUTPUT_TOKENS
 }
 
+export const FALLBACK_PRICE_MICROS_PER_MILLION = 1_000_000
+
+function normalizePriceMicros(raw) {
+  if (raw === null || raw === undefined || raw === '') return FALLBACK_PRICE_MICROS_PER_MILLION
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : FALLBACK_PRICE_MICROS_PER_MILLION
+}
+
 export function gatewayModels(user) {
   const list = Array.isArray(user?.gateway?.models) ? user.gateway.models : []
   const seen = new Set()
@@ -39,7 +47,14 @@ export function gatewayModels(user) {
     const id = item.id.trim()
     if (!id || seen.has(id)) continue
     seen.add(id)
-    result.push({ id, status: String(item.status || '').toUpperCase() })
+    result.push({
+      id,
+      status: String(item.status || '').toUpperCase(),
+      inputMicrosPerMillion: normalizePriceMicros(item.inputMicrosPerMillion),
+      cachedInputMicrosPerMillion: normalizePriceMicros(item.cachedInputMicrosPerMillion),
+      outputMicrosPerMillion: normalizePriceMicros(item.outputMicrosPerMillion),
+      customPricing: !!item.customPricing,
+    })
   }
   return result
 }

@@ -18,13 +18,16 @@
         <div class="card-body">
           <ul class="note-list">
             <li>
-              <strong>单价：</strong>输入与输出 Token 分别按每 Token {{ priceMicros }} 微元计费；例如 1,000 Token = {{ exampleYuan }}。
+              <strong>按模型定价：</strong>各模型由管理员按官方价格配置输入、缓存读取与输出单价（单位 <code>¥ / 百万 Token</code>），填 0 表示免费；未单独配置的模型使用默认兜底价 {{ defaultFallbackPriceYuan }} / 百万 Token。可在「API Key → 模型目录与价格」查看各模型实时单价。
+            </li>
+            <li>
+              <strong>缓存读取计费：</strong>若上游返回 <code>prompt_tokens_details.cached_tokens</code> 或 <code>prompt_cache_hit_tokens</code>，命中缓存的输入部分按缓存读取价计费，其余输入按输入价计费。
             </li>
             <li>
               <strong>双限额：</strong>每次调用同时受「账号总额度」与「子 Key 额度上限」限制，任一余额不足即拒绝。
             </li>
             <li>
-              <strong>预扣与结算：</strong>请求前按输入大小与输出上限预扣。两个输出上限参数均省略时，默认 {{ defaultMaxTokens }} Token；预扣不足时可调小 <code>max_tokens</code> 或 <code>max_completion_tokens</code> 重试。结束后按实际 usage 结算，多退少补。
+              <strong>预扣与结算：</strong>请求前按输入大小与输出上限按最坏单价（<code>max(输入价, 缓存价)</code> 与输出价）预扣。两个输出上限参数均省略时，默认 {{ defaultMaxTokens }} Token；预扣不足时可调小 <code>max_tokens</code> 或 <code>max_completion_tokens</code> 重试。结束后按实际 usage 结算，多退少补。
             </li>
             <li>
               <strong>估算：</strong>流式调用会向上游请求尾帧 usage。上游未提供实际用量时按预扣额度估算，日志费用旁标注「估算」，未知 Token 数显示为「—」。
@@ -47,6 +50,9 @@
         <div class="stat">
           <div class="stat-label">总 Token 数</div>
           <div class="stat-value">{{ fmtNumber(overview?.totalTokens) }}</div>
+          <div v-if="overview?.totalCachedTokens > 0" class="small muted" style="margin-top: 2px">
+            含缓存读取 {{ fmtNumber(overview.totalCachedTokens) }}
+          </div>
         </div>
         <div class="stat">
           <div class="stat-label">总费用</div>
@@ -63,6 +69,51 @@
       </div>
 
       <div v-if="error" class="alert alert-error" style="margin-bottom: 14px">{{ error }}</div>
+
+      <div v-if="overview?.byModel?.length" class="card" style="margin-bottom: 16px">
+        <div class="card-head">
+          <h2 class="card-title">按模型消耗分布</h2>
+          <span class="small muted">与当前筛选条件同步，点击模型名可筛选明细</span>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>模型</th>
+                <th class="num">调用次数</th>
+                <th class="num">输入 Token</th>
+                <th class="num">缓存读取</th>
+                <th class="num">输出 Token</th>
+                <th class="num">费用</th>
+                <th class="num">平均延迟</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="m in overview.byModel" :key="m.model">
+                <td>
+                  <button class="btn-link mono" type="button" @click="filterByModel(m.model)">{{ m.model }}</button>
+                </td>
+                <td class="num">{{ fmtNumber(m.callCount) }}</td>
+                <td class="num">{{ fmtNumber(m.promptTokens) }}</td>
+                <td class="num nowrap">
+                  {{ fmtNumber(m.cachedTokens) }}
+                  <span v-if="m.promptTokens > 0" class="muted small">
+                    ({{ fmtPercent(m.cachedTokens / m.promptTokens) }})
+                  </span>
+                </td>
+                <td class="num">{{ fmtNumber(m.completionTokens) }}</td>
+                <td class="num nowrap">
+                  {{ fmtMicros(m.costMicros) }}
+                  <span v-if="overview.totalCostMicros > 0" class="muted small">
+                    ({{ fmtPercent(m.costMicros / overview.totalCostMicros) }})
+                  </span>
+                </td>
+                <td class="num nowrap">{{ fmtMs(m.avgLatencyMs) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
 
       <div class="card">
         <div class="toolbar">
@@ -145,6 +196,7 @@
                 <th v-if="isAdmin">渠道</th>
                 <th>模型</th>
                 <th class="num">输入 Token</th>
+                <th class="num">缓存读取</th>
                 <th class="num">输出 Token</th>
                 <th class="num">费用</th>
                 <th class="num">延迟</th>
@@ -155,10 +207,10 @@
             </thead>
             <tbody>
               <tr v-if="loading && !items.length">
-                <td :colspan="isAdmin ? 13 : 11" class="empty"><span class="spinner"></span> 加载中…</td>
+                <td :colspan="isAdmin ? 14 : 12" class="empty"><span class="spinner"></span> 加载中…</td>
               </tr>
               <tr v-else-if="!items.length">
-                <td :colspan="isAdmin ? 13 : 11" class="empty">暂无日志记录。</td>
+                <td :colspan="isAdmin ? 14 : 12" class="empty">暂无日志记录。</td>
               </tr>
               <tr v-for="log in items" :key="log.requestId">
                 <td class="nowrap muted small">{{ fmtTime(log.createdAt) }}</td>
@@ -173,6 +225,7 @@
                 <td v-if="isAdmin" class="muted">#{{ log.channelId ?? '—' }}</td>
                 <td><span class="tag">{{ log.model || '—' }}</span></td>
                 <td class="num">{{ fmtLogTokens(log.promptTokens, log.estimatedCharge) }}</td>
+                <td class="num">{{ fmtLogTokens(log.cachedTokens, log.estimatedCharge) }}</td>
                 <td class="num">{{ fmtLogTokens(log.completionTokens, log.estimatedCharge) }}</td>
                 <td class="num nowrap">
                   {{ fmtMicros(log.costMicros) }}
@@ -257,7 +310,12 @@ function compactYuan(micros) {
   return `${n < 0 ? '-' : ''}¥${yuan}.${frac}`
 }
 
-const exampleYuan = computed(() => compactYuan(1000 * priceMicros.value))
+const defaultFallbackPriceYuan = computed(() => compactYuan(1_000_000 * priceMicros.value))
+
+function filterByModel(model) {
+  filters.model = model
+  search()
+}
 
 const keyMap = computed(() => {
   const map = new Map()
