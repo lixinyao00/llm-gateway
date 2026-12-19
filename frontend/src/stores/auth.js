@@ -25,38 +25,20 @@ export async function register(username, password) {
 }
 
 export async function fetchMe() {
-  if (!getToken()) {
+  const token = getToken()
+  if (!token) {
     auth.user = null
     auth.loaded = true
     return null
   }
   try {
-    auth.user = await authApi.me()
+    const me = await authApi.me()
+    if (getToken() === token) auth.user = me
   } catch (e) {
-    // 只有明确的 401 才视为登录失效；网络抖动或 5xx 保留当前登录状态
-    if (e?.status === 401) {
-      setToken('')
-      auth.user = null
-    }
+    if (e?.status === 401 && getToken() === token) logout()
   }
   auth.loaded = true
   return auth.user
-}
-
-// 刷新当前用户信息（含个人剩余额度）；网络短错时静默保留现有状态
-export async function refreshMe() {
-  if (!getToken()) return null
-  try {
-    const me = await authApi.me()
-    if (me) auth.user = me
-    return me
-  } catch (e) {
-    if (e?.status === 401) {
-      setToken('')
-      auth.user = null
-    }
-    return null
-  }
 }
 
 export function logout() {

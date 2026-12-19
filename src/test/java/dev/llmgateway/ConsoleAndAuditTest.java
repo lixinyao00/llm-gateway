@@ -31,6 +31,7 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -162,6 +163,51 @@ class ConsoleAndAuditTest {
                 .andExpect(status().isOk());
         mvc.perform(bearer(get("/v1/models"), key)).andExpect(status().isUnauthorized());
         mvc.perform(bearer(get("/api/auth/me"), user.token)).andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void upstreamCredentialStaysBoundToItsOriginUnlessExplicitlyChanged() throws Exception {
+        String admin = login("admin");
+        var input = new HashMap<String, Object>(Map.of("name", "origin", "provider", "Mock",
+                "baseUrl", "https://previous.example/v1", "models", "mock", "weight", 1));
+        var open = call(body(bearer(post("/api/admin/channels"), admin), input), 201);
+        assertThat(open.get("apiKey").isNull()).isTrue();
+        input.put("apiKey", UUID.randomUUID().toString());
+        long id = call(body(bearer(post("/api/admin/channels"), admin), input), 201).get("id").asLong();
+        String encrypted = channels.selectById(id).apiKey;
+        input.put("apiKey", "");
+        input.put("baseUrl", "https://previous.example:443/new/v1");
+        mvc.perform(body(bearer(put("/api/admin/channels/{id}", id), admin), input)).andExpect(status().isOk());
+        assertThat(channels.selectById(id).apiKey).isEqualTo(encrypted);
+
+        for (String origin : List.of("https://next.example/v1", "https://previous.example:8443/v1",
+                "http://previous.example/v1")) {
+            input.put("baseUrl", origin);
+            mvc.perform(body(bearer(put("/api/admin/channels/{id}", id), admin), input))
+                    .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("channel_key_required"));
+        }
+        assertThat(channels.selectById(id).baseUrl).isEqualTo("https://previous.example/new/v1");
+        assertThat(channels.selectById(id).apiKey).isEqualTo(encrypted);
+
+        input.put("apiKey", UUID.randomUUID().toString());
+        mvc.perform(body(bearer(put("/api/admin/channels/{id}", id), admin), input))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.apiKey").value("••••••••"));
+        assertThat(channels.selectById(id).apiKey).isNotEqualTo(encrypted);
+        input.put("clearApiKey", true);
+        mvc.perform(body(bearer(put("/api/admin/channels/{id}", id), admin), input))
+                .andExpect(status().isBadRequest());
+        input.remove("apiKey");
+        input.put("baseUrl", "http://local-mock.example/v1");
+        mvc.perform(body(bearer(put("/api/admin/channels/{id}", id), admin), input)).andExpect(status().isOk());
+        assertThat(channels.selectById(id).apiKey).isNull();
+    }
+
+    @Test
+    void issuingKeyWithoutRpmUsesDefault() throws Exception {
+        var user = newUser();
+        long id = call(body(bearer(post("/api/keys"), user.token), Map.of("keyName", "defaults")), 201)
+                .get("id").asLong();
+        assertThat(keyRows.selectById(id).rpmLimit).isEqualTo(60);
     }
 
     @Test

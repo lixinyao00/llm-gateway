@@ -51,7 +51,7 @@ export async function request(method, path, { params, body } = {}) {
   }
 
   if (!res.ok) {
-    if (res.status === 401 && onUnauthorized) onUnauthorized()
+    if (res.status === 401 && token && token === getToken()) onUnauthorized?.()
     const msg = (data && data.message) || `请求失败（${res.status}）`
     const err = new Error(msg)
     err.status = res.status

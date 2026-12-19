@@ -14,6 +14,8 @@ import okhttp3.Response;
 import okhttp3.ResponseBody;
 import okio.Buffer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
@@ -21,6 +23,7 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -28,6 +31,54 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class SseFailoverTest {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void upstreamAuthFailureCountsAndOnlyReturns502WithoutBackup(boolean withBackup) throws Exception {
+        var json = new ObjectMapper();
+        var primary = channel(1, "primary");
+        var backup = channel(2, "backup");
+        var breaker = new CircuitBreaker(3, Duration.ofSeconds(30), System::nanoTime);
+        var backupBreaker = new CircuitBreaker(3, Duration.ofSeconds(30), System::nanoTime);
+        var router = mock(ChannelRouter.class);
+        var attempts = new ArrayDeque<ChannelRouter.Attempt>();
+        attempts.add(new ChannelRouter.Attempt(primary, breaker, breaker.acquire()));
+        if (withBackup) {
+            attempts.add(new ChannelRouter.Attempt(backup, backupBreaker, backupBreaker.acquire()));
+        }
+        when(router.candidates("mock")).thenReturn(withBackup ? List.of(primary, backup) : List.of(primary));
+        when(router.next(any())).thenAnswer(call -> attempts.poll());
+        var http = new OkHttpClient.Builder().addInterceptor(chain -> {
+            boolean rejected = chain.request().url().host().equals("primary");
+            String body = rejected ? "{}" : """
+                    {"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}
+                    """;
+            return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(rejected ? 401 : 200).message(rejected ? "Unauthorized" : "OK")
+                    .body(ResponseBody.create(body, MediaType.get("application/json"))).build();
+        }).build();
+        var limiter = mock(SlidingWindowLimiter.class);
+        when(limiter.allow(2, 60, "test")).thenReturn(true);
+        var audit = mock(AuditRelay.class);
+        when(audit.settle(any())).thenAnswer(call -> call.<AuditEvent>getArgument(0).costMicros());
+        var proxy = new ChatProxy(router, mock(ChannelSecrets.class), limiter, mock(QuotaService.class),
+                audit, http, json, immediateExecutor(), mock(ThreadPoolTaskScheduler.class));
+        var input = (ObjectNode) json.readTree("""
+                {"model":"mock","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}
+                """);
+        var key = new KeyIdentity(2, 1, "mock", 60, 100, 0, 1, 100, 0, 1, null);
+
+        var result = (ResponseEntity<?>) proxy.forward(key, ChatRequest.from(input), "test").getResult();
+        assertThat(result.getStatusCode().value()).isEqualTo(withBackup ? 200 : 502);
+        if (!withBackup) {
+            assertThat(json.valueToTree(result.getBody()).at("/error/code").asText()).isEqualTo("upstream_auth_failed");
+        }
+        assertThat(breaker.snapshot().failures()).isEqualTo(1);
+        var captured = ArgumentCaptor.forClass(AuditEvent.class);
+        verify(audit).settle(captured.capture());
+        assertThat(captured.getValue().channelId()).isEqualTo(withBackup ? 2L : 1L);
+        assertThat(captured.getValue().costMicros()).isEqualTo(withBackup ? 2L : 0L);
+    }
+
     @Test
     void invalidFirstFrameFailsOverWithoutChargingThePrimary() throws Exception {
         var json = new ObjectMapper();
@@ -56,17 +107,12 @@ class SseFailoverTest {
                     .header("Content-Type", "text/event-stream").body(ResponseBody.create(frames,
                             MediaType.get("text/event-stream"))).build();
         }).build();
-        var io = mock(ThreadPoolTaskExecutor.class);
-        doAnswer(call -> {
-            call.<Runnable>getArgument(0).run();
-            return null;
-        }).when(io).execute(any(Runnable.class));
         var limiter = mock(SlidingWindowLimiter.class);
         when(limiter.allow(2, 60, "test")).thenReturn(true);
         var audit = mock(AuditRelay.class);
         when(audit.settle(any())).thenAnswer(call -> call.<AuditEvent>getArgument(0).costMicros());
         var proxy = new ChatProxy(router, mock(ChannelSecrets.class), limiter, mock(QuotaService.class),
-                audit, http, json, io, mock(ThreadPoolTaskScheduler.class));
+                audit, http, json, immediateExecutor(), mock(ThreadPoolTaskScheduler.class));
 
         var key = new KeyIdentity(2, 1, "mock", 60, 100, 0, 1, 100, 0, 1, null);
         var input = (ObjectNode) json.readTree("""
@@ -82,6 +128,15 @@ class SseFailoverTest {
         assertThat(captured.getValue().channelId()).isEqualTo(2);
         assertThat(captured.getValue().costMicros()).isEqualTo(5);
         assertThat(captured.getValue().httpStatus()).isEqualTo(200);
+    }
+
+    private static ThreadPoolTaskExecutor immediateExecutor() {
+        var io = mock(ThreadPoolTaskExecutor.class);
+        doAnswer(call -> {
+            call.<Runnable>getArgument(0).run();
+            return null;
+        }).when(io).execute(any(Runnable.class));
+        return io;
     }
 
     private static UpstreamChannel channel(long id, String host) {

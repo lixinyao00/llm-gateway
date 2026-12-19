@@ -7,6 +7,9 @@ import dev.llmgateway.mapper.UpstreamChannelMapper;
 import dev.llmgateway.model.UpstreamChannel;
 import okhttp3.HttpUrl;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Instant;
 import java.util.List;
@@ -37,8 +40,9 @@ public class ChannelCatalog {
         return enabled;
     }
 
+    @Transactional
     public UpstreamChannel save(Long id, String name, String provider, String url, String apiKey,
-                                String models, int weight, String status) {
+                                boolean clearApiKey, String models, int weight, String status) {
         var parsed = HttpUrl.parse(url);
         if (parsed == null || !parsed.username().isEmpty() || !parsed.password().isEmpty()
                 || parsed.query() != null || parsed.fragment() != null) {
@@ -53,12 +57,17 @@ public class ChannelCatalog {
             throw ApiException.invalid("At least one model must be configured");
         }
 
+        boolean replaceKey = apiKey != null && !apiKey.isBlank();
+        if (clearApiKey && replaceKey) {
+            throw ApiException.invalid("Choose either a replacement API key or clearApiKey");
+        }
+
         UpstreamChannel channel = new UpstreamChannel();
         channel.id = id;
         channel.name = name.strip();
         channel.provider = provider.strip();
         channel.baseUrl = base;
-        if (apiKey != null && !apiKey.isBlank()) {
+        if (replaceKey) {
             if (!apiKey.matches("[!-~]+")) {
                 throw ApiException.invalid("Channel API key must contain visible ASCII without spaces");
             }
@@ -70,11 +79,31 @@ public class ChannelCatalog {
         channel.updatedAt = Instant.now();
         if (id == null) {
             channels.insert(channel);
-        } else if (channels.updateById(channel) != 1) {
-            throw ApiException.missing("Channel not found");
+        } else {
+            UpstreamChannel previous = channels.lock(id);
+            if (previous == null) {
+                throw ApiException.missing("Channel not found");
+            }
+            if (previous.apiKey != null && !replaceKey && !clearApiKey
+                    && !sameOrigin(HttpUrl.parse(previous.baseUrl), parsed)) {
+                throw new ApiException(409, "channel_key_required",
+                        "Changing the channel origin requires a new API key or explicit clearance");
+            }
+            channels.update(channel, new UpdateWrapper<UpstreamChannel>().eq("id", id)
+                    .set(clearApiKey, "api_key", null));
         }
-        invalidate();
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                invalidate();
+            }
+        });
         return channels.selectById(channel.id);
+    }
+
+    private static boolean sameOrigin(HttpUrl previous, HttpUrl next) {
+        return previous != null && previous.scheme().equals(next.scheme())
+                && previous.host().equals(next.host()) && previous.port() == next.port();
     }
 
     public UpstreamChannel changeStatus(long id, String status) {

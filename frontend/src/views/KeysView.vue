@@ -178,7 +178,7 @@ import { onMounted, reactive, ref } from 'vue'
 import AppShell from '../components/AppShell.vue'
 import Modal from '../components/Modal.vue'
 import { keysApi } from '../api'
-import { auth, isAdmin, refreshMe } from '../stores/auth'
+import { auth, isAdmin, fetchMe } from '../stores/auth'
 import { fmtMicros, fmtTime, isoToLocalInput, localInputToIso, parseModels } from '../utils/format'
 
 const DEFAULT_RPM = 60
@@ -216,7 +216,7 @@ async function load() {
 // 刷新密钥列表与个人额度（单独拉取 /api/auth/me 以获取最新个人剩余额度）
 function reload() {
   load()
-  refreshMe()
+  fetchMe()
 }
 
 function clearFilter() {
@@ -326,7 +326,7 @@ async function save() {
     showForm.value = false
     editing.value = null
     await load()
-    refreshMe()
+    fetchMe()
   } catch (e) {
     formError.value = e.message || '保存失败'
   } finally {

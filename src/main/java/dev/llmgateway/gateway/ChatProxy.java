@@ -136,6 +136,7 @@ public class ChatProxy {
 
         private String exchange(List<UpstreamChannel> remaining) {
             ChannelRouter.Attempt attempt;
+            Long rejectedCredentialsChannel = null;
             while (!cancelled && (attempt = router.next(remaining)) != null) {
                 var channel = attempt.channel();
                 channelId = channel.id;
@@ -156,6 +157,11 @@ public class ChatProxy {
                     }
                     try (Response response = upstream.execute()) {
                         int status = response.code();
+                        if (status == 401) {
+                            rejectedCredentialsChannel = channel.id;
+                            attempt.failure();
+                            continue;
+                        }
                         if (status == 429 || status >= 500) {
                             attempt.failure();
                             continue;
@@ -187,6 +193,10 @@ public class ChatProxy {
                 } finally {
                     call.set(null);
                 }
+            }
+            if (!cancelled && rejectedCredentialsChannel != null) {
+                channelId = rejectedCredentialsChannel;
+                throw new ApiException(502, "upstream_auth_failed", "Upstream channel rejected its credentials");
             }
             throw ApiException.unavailable("No healthy upstream channel responded");
         }

@@ -4,12 +4,10 @@
       <div class="page-head">
         <div>
           <h1 class="page-title">用量统计</h1>
-          <p class="page-sub">调用概览与请求日志，可按 Key、模型、用户筛选；概览统计基于已记录请求。</p>
+          <p class="page-sub">按 Key、模型或用户筛选已记录的请求，概览与明细同步更新。</p>
         </div>
         <button class="btn" type="button" :disabled="loading" @click="refreshAll">刷新</button>
       </div>
-
-      <p class="muted small" style="margin: -8px 0 12px">以下概览统计基于已记录的请求日志，并应用当前已查询的筛选条件。</p>
 
       <div class="stat-grid">
         <div class="stat">
@@ -167,41 +165,28 @@ function snapshotFilters() {
   applied.userId = filters.userId
 }
 
-async function loadOverview(seq) {
-  try {
-    const res = await statsApi.overview(filterParams())
-    if (seq !== requestSeq) return
-    overview.value = res
-  } catch (e) {
-    if (seq !== requestSeq) return
-    error.value = e.message || '加载概览失败'
-  }
-}
-
-async function loadLogs(seq) {
+async function loadAll() {
+  const seq = ++requestSeq
+  const params = filterParams()
+  error.value = ''
   loading.value = true
   try {
-    const params = { ...filterParams(), page: page.page, size: page.size }
-    const res = await statsApi.logs(params)
+    const [summary, res] = await Promise.all([
+      statsApi.overview(params),
+      statsApi.logs({ ...params, page: page.page, size: page.size }),
+    ])
     if (seq !== requestSeq) return
+    overview.value = summary
     items.value = res?.items || []
     total.value = res?.total || 0
     if (res?.page) page.page = res.page
     if (res?.size) page.size = res.size
   } catch (e) {
     if (seq !== requestSeq) return
-    error.value = e.message || '加载日志失败'
+    error.value = e.message || '加载用量统计失败'
   } finally {
     if (seq === requestSeq) loading.value = false
   }
-}
-
-// 概览与日志使用同一份筛选快照并行加载；只接受最新一次请求的响应
-function loadAll() {
-  const seq = ++requestSeq
-  error.value = ''
-  loadLogs(seq)
-  loadOverview(seq)
 }
 
 function search() {

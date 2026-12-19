@@ -59,7 +59,7 @@ public class ChannelAdminController {
 
     private ChannelView save(Long id, ChannelInput input) {
         var channel = channels.save(id, input.name(), input.provider(), input.baseUrl(), input.apiKey(),
-                input.models(), input.weight(), input.status());
+                input.clearApiKey(), input.models(), input.weight(), input.status());
         router.reset(channel.id);
         return ChannelView.from(channel);
     }
@@ -67,7 +67,7 @@ public class ChannelAdminController {
     record ChannelInput(@NotBlank @Size(max = 80) String name, @NotBlank @Size(max = 40) String provider,
                         @NotBlank @Size(max = 500) String baseUrl, @Size(max = 1000) String apiKey,
                         @NotBlank @Size(max = 1024) String models, @NotNull @Min(1) @Max(1000) Integer weight,
-                        String status) {}
+                        String status, boolean clearApiKey) {}
 
     record ChannelView(long id, String name, String provider, String baseUrl, String apiKey,
                        String models, int weight, String status) {
