@@ -70,16 +70,3 @@ export function modelStatusLabel(status) {
   if (s === 'DISABLED') return '已禁用'
   return '未知状态'
 }
-
-export const KEY_PLACEHOLDER = '<YOUR_API_KEY>'
-export const MODEL_PLACEHOLDER = '<YOUR_MODEL>'
-
-// 最小 curl 示例只使用占位符，不包含明文 Key
-export function buildCurlExample(baseUrl) {
-  return [
-    `curl ${baseUrl}/chat/completions \\`,
-    `  -H "Authorization: Bearer ${KEY_PLACEHOLDER}" \\`,
-    `  -H "Content-Type: application/json" \\`,
-    `  -d '{"model":"${MODEL_PLACEHOLDER}","messages":[{"role":"user","content":"你好"}],"max_tokens":128}'`,
-  ].join('\n')
-}

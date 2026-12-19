@@ -890,20 +890,6 @@ textarea {
 }
 
 /* ---------- 补充：接入信息 / 模型选择 / 日志错误 ---------- */
-.code-box {
-  margin: 0;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: #f6f8fb;
-  font-family: var(--mono);
-  font-size: 12.5px;
-  line-height: 1.55;
-  white-space: pre-wrap;
-  word-break: break-word;
-  overflow-x: auto;
-}
-.code-box code,
 .hint code {
   font-family: var(--mono);
   font-size: 12px;
@@ -995,23 +981,6 @@ textarea {
   color: var(--text-3);
   line-height: 1.45;
 }
-.connect-grid {
-  display: grid;
-  grid-template-columns: minmax(260px, 1fr) minmax(320px, 1.35fr);
-  gap: 16px;
-  align-items: start;
-}
-.field-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.field-head > label {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text-2);
-}
 .section-divider {
   height: 1px;
   background: var(--border);
@@ -1021,12 +990,6 @@ textarea {
   border: 1px solid var(--border);
   border-radius: 10px;
   overflow-x: auto;
-}
-
-@media (max-width: 960px) {
-  .connect-grid {
-    grid-template-columns: 1fr;
-  }
 }
 
 @media (max-width: 860px) {

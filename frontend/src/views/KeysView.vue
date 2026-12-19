@@ -36,36 +36,19 @@
         </div>
       </div>
 
-      <!-- 接入信息：Base URL 与最小 curl 示例（仅占位符，不含明文 Key） -->
       <div class="card" style="margin-bottom: 18px">
         <div class="card-head">
           <h2 class="card-title">接入信息</h2>
           <span class="muted small">调用需要你的 API Key 与模型 ID（Model）</span>
         </div>
         <div class="card-body" style="display: flex; flex-direction: column; gap: 16px">
-          <div class="connect-grid">
-            <div class="field">
-              <div class="field-head">
-                <label for="gateway-base-url">Base URL</label>
-                <button class="btn btn-sm" type="button" @click="copyBaseUrl">{{ baseCopied ? '已复制' : '复制 Base URL' }}</button>
-              </div>
-              <input id="gateway-base-url" class="input mono" type="text" readonly :value="baseUrl" style="background: #f8fafd" />
-              <span class="hint">在 OpenAI 兼容客户端填写以上地址。用子 Key 调用 <code>GET {{ basePath }}/models</code> 可以查询它实际可用的模型。</span>
+          <div class="field">
+            <label for="gateway-base-url">Base URL</label>
+            <div class="copy-row">
+              <input id="gateway-base-url" class="input mono" type="text" readonly :value="baseUrl" />
+              <button class="btn btn-sm" type="button" @click="copyBaseUrl">{{ baseCopied ? '已复制' : '复制 Base URL' }}</button>
             </div>
-            <div class="field">
-              <div class="field-head">
-                <label for="gateway-curl">最小 curl 示例</label>
-                <button class="btn btn-sm" type="button" @click="copyCurl">{{ curlCopied ? '已复制' : '复制示例' }}</button>
-              </div>
-              <pre id="gateway-curl" class="code-box">{{ curlExample }}</pre>
-              <span class="hint">
-                请将 <code>{{ KEY_PLACEHOLDER }}</code> 替换为你的 API Key，将 <code>{{ MODEL_PLACEHOLDER }}</code> 替换为可用模型 ID，例如
-                <template v-if="availableModels.length">
-                  <span v-for="m in availableModels.slice(0, 3)" :key="m.id" class="tag">{{ m.id }}</span>
-                </template>
-                <template v-else>具体模型名</template>
-              </span>
-            </div>
+            <span class="hint">在 OpenAI 兼容客户端填写以上地址。用子 Key 调用 <code>GET {{ basePath }}/models</code> 可以查询它实际可用的模型。</span>
           </div>
           <div class="section-divider"></div>
           <div>
@@ -334,21 +317,12 @@
         </div>
       </div>
       <div class="field">
-        <label>最小 curl 示例（占位符）</label>
-        <pre class="code-box">{{ curlExample }}</pre>
-        <span class="hint">
-          示例不含明文 Key：请将 <code>{{ KEY_PLACEHOLDER }}</code> 替换为上方刚签发的 Key，将 <code>{{ MODEL_PLACEHOLDER }}</code> 替换为模型 ID。
-          <template v-if="createdModelView?.models.length">
-            当前该 Key 可用：<span v-for="m in createdModelView.models.slice(0, 4)" :key="m" class="tag">{{ m }}</span>
-            <template v-if="createdModelView.models.length > 4"> 等 {{ createdModelView.models.length }} 个模型</template>
-          </template>
-          <template v-else>
-            当前该 Key 暂无可调用模型（所选模型暂不可用、未启用对应渠道或已过期）。
-          </template>
-        </span>
-        <div class="copy-row" style="justify-content: flex-start">
-          <button class="btn btn-sm" type="button" @click="copyCurl">{{ curlCopied ? '已复制' : '复制示例' }}</button>
+        <span class="small">当前可用模型</span>
+        <div v-if="createdModelView?.models.length">
+          <span v-for="model in createdModelView.models.slice(0, 4)" :key="model" class="tag">{{ model }}</span>
+          <span v-if="createdModelView.models.length > 4" class="hint">等 {{ createdModelView.models.length }} 个模型</span>
         </div>
+        <span v-else class="hint">当前该 Key 暂无可调用模型。</span>
       </div>
       <template #footer>
         <button class="btn btn-primary" type="button" @click="created = null">完成</button>
@@ -377,10 +351,7 @@ import {
   yuanInputToMicros,
 } from '../utils/format'
 import {
-  KEY_PLACEHOLDER,
-  MODEL_PLACEHOLDER,
   availableGatewayModels,
-  buildCurlExample,
   gatewayBasePath,
   gatewayBaseUrl,
   gatewayModels,
@@ -407,12 +378,10 @@ const original = reactive({ allowedModels: '', expiresAt: '', expiresLocal: '', 
 const created = ref(null)
 const copied = ref(false)
 const baseCopied = ref(false)
-const curlCopied = ref(false)
 const nowTick = ref(Date.now())
 
 const baseUrl = computed(() => gatewayBaseUrl(auth.user))
 const basePath = computed(() => gatewayBasePath(auth.user))
-const curlExample = computed(() => buildCurlExample(baseUrl.value))
 const catalogModels = computed(() => gatewayModels(auth.user))
 const availableModels = computed(() => availableGatewayModels(auth.user))
 const availableIds = computed(() => new Set(availableModels.value.map((m) => m.id)))
@@ -695,7 +664,6 @@ async function save() {
       const res = await keysApi.create(payload)
       copied.value = false
       baseCopied.value = false
-      curlCopied.value = false
       created.value = {
         ...res,
         keyName: form.keyName,
@@ -736,10 +704,6 @@ async function copyKey() {
 
 async function copyBaseUrl() {
   baseCopied.value = await copyText(baseUrl.value)
-}
-
-async function copyCurl() {
-  curlCopied.value = await copyText(curlExample.value)
 }
 
 let expiryTimer
